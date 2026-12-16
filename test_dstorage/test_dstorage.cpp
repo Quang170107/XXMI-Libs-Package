@@ -794,6 +794,22 @@ static bool RunSelfTest(ID3D11Device *dev, ID3D11DeviceContext *ctx)
 	ok = ok && reinit_ok;
 	std::printf("%s: Re-initialization after Shutdown!\n", reinit_ok ? "PASS" : "FAIL");
 
+	std::printf("\n--- Testing D3D12 DirectStorage Fallback Path (cpu_direct_upload=0) ---\n");
+	{
+		DirectStorageLoader::Shutdown();
+		auto cfg = DirectStorageLoader::GetConfig();
+		cfg.cpu_direct_upload = 0;
+		cfg.gpu_decompression = 1;
+		DirectStorageLoader::SetConfig(cfg);
+		const bool d3d12_ok = TestShadowGddsAutoResolution(dev, ctx, p_shadow_dds.c_str(), p_shadow_gdds.c_str());
+		cfg.cpu_direct_upload = -1;
+		cfg.gpu_decompression = -1;
+		DirectStorageLoader::SetConfig(cfg);
+		DirectStorageLoader::Shutdown();
+		ok = ok && d3d12_ok;
+		std::printf("%s: D3D12 DirectStorage path regression check!\n", d3d12_ok ? "PASS" : "FAIL");
+	}
+
 	const auto stats = DirectStorageLoader::GetStats();
 	std::printf("\nFinal Stats: loaded=%llu gdds=%llu dds=%llu shadowHits=%llu fallbacks=%llu failures=%llu batches=%llu\n",
 	            static_cast<unsigned long long>(stats.textures_loaded),
@@ -813,6 +829,7 @@ static bool RunBenchCase(
 	ID3D11Device *dev,
 	const std::vector<std::wstring> &files,
 	const char *label,
+	int cpu_direct,
 	int gpu_decomp,
 	uint32_t cpu_threads,
 	uint32_t max_tex_size,
@@ -823,6 +840,7 @@ static bool RunBenchCase(
 	cfg.enabled = true;
 	cfg.async_loading = true;
 	cfg.gdds_only = true;
+	cfg.cpu_direct_upload = cpu_direct;
 	cfg.gpu_decompression = gpu_decomp;
 	cfg.cpu_decompression_threads = cpu_threads;
 	cfg.max_texture_size = max_tex_size;
@@ -909,10 +927,10 @@ static bool RunBenchmark(ID3D11Device *dev, const wchar_t *target)
 	}
 	std::printf("\n=== Benchmarking %zu .gdds file(s) from %ls ===\n", files.size(), target);
 	bool ok = true;
-	ok = ok && RunBenchCase(dev, files, "CPU_Decomp(6t, 32MB) maxTex=2048", 0, 6, 2048, 32);
-	ok = ok && RunBenchCase(dev, files, "CPU_Decomp(8t, 64MB) maxTex=2048", 0, 8, 2048, 64);
-	ok = ok && RunBenchCase(dev, files, "CPU_Decomp(8t, 64MB) maxTex=0", 0, 8, 0, 64);
-	ok = ok && RunBenchCase(dev, files, "GPU_Decomp(64MB) maxTex=2048", 1, 0, 2048, 64);
+	ok = ok && RunBenchCase(dev, files, "CPU_Direct(8w) maxTex=2048", 1, 0, 8, 2048, 0);
+	ok = ok && RunBenchCase(dev, files, "CPU_Direct(8w) maxTex=0", 1, 0, 8, 0, 0);
+	ok = ok && RunBenchCase(dev, files, "DS_CPU_Decomp(8t,64MB) max=2048", 0, 0, 8, 2048, 64);
+	ok = ok && RunBenchCase(dev, files, "DS_GPU_Decomp(64MB) maxTex=2048", 0, 1, 0, 2048, 64);
 	return ok;
 }
 

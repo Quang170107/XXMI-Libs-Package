@@ -66,10 +66,12 @@ void LogMsg(const char *msg, HRESULT hr = S_OK)
 
 typedef HRESULT(WINAPI *DStorageGetFactoryFn)(REFIID riid, void **ppv);
 typedef HRESULT(WINAPI *DStorageSetConfiguration1Fn)(DSTORAGE_CONFIGURATION1 const *configuration);
+typedef HRESULT(WINAPI *DStorageCreateCompressionCodecFn)(DSTORAGE_COMPRESSION_FORMAT format, UINT32 numThreads, REFIID riid, void **ppv);
 typedef HRESULT(WINAPI *D3D12CreateDeviceFn)(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void **ppDevice);
 
 DStorageGetFactoryFn g_pfn_get_factory = nullptr;
 DStorageSetConfiguration1Fn g_pfn_set_config1 = nullptr;
+DStorageCreateCompressionCodecFn g_pfn_create_codec = nullptr;
 D3D12CreateDeviceFn g_pfn_d3d12_create = nullptr;
 HMODULE g_h_dstorage_core = nullptr;
 HMODULE g_h_dstorage = nullptr;
@@ -81,6 +83,7 @@ DirectStorageConfig g_config;
 
 std::mutex g_state_mutex;
 std::mutex g_submit_mutex;
+std::mutex g_sync_codec_mutex;
 std::vector<uint8_t> g_tail_scratch;
 std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_init_failed{false};
@@ -89,11 +92,14 @@ ID3D11Device *g_game_device = nullptr;
 ComPtr<IDXGIAdapter3> g_adapter3;
 ComPtr<ID3D12Device> g_d12dev;
 ComPtr<IDStorageFactory> g_ds_factory;
+ComPtr<IDStorageCompressionCodec> g_sync_codec;
 bool g_is_uma = true;
 UINT64 g_detected_vram_budget = 0;
 UINT64 g_effective_soft_cap_bytes = 1024ull * 1024ull * 1024ull;
 UINT64 g_staging_buffer_bytes = 32ull * 1024ull * 1024ull;
 bool g_gpu_decomp_active = false;
+bool g_cpu_direct_active = false;
+uint32_t g_cpu_direct_workers = 0;
 
 ComPtr<IDStorageQueue> g_ds_queue;
 ComPtr<IDStorageQueue> g_ds_mem_queue;
@@ -141,6 +147,7 @@ std::deque<AsyncWorkItem> g_q_scene;
 bool g_worker_started = false;
 bool g_worker_stop = false;
 std::thread g_worker_thread;
+std::vector<std::thread> g_extra_workers;
 
 std::wstring GetModuleDirectory()
 {
@@ -189,6 +196,9 @@ bool LoadRuntimeLibraries()
 
 	g_pfn_set_config1 = reinterpret_cast<DStorageSetConfiguration1Fn>(
 		reinterpret_cast<void *>(GetProcAddress(g_h_dstorage, "DStorageSetConfiguration1")));
+
+	g_pfn_create_codec = reinterpret_cast<DStorageCreateCompressionCodecFn>(
+		reinterpret_cast<void *>(GetProcAddress(g_h_dstorage, "DStorageCreateCompressionCodec")));
 
 	g_pfn_get_factory = reinterpret_cast<DStorageGetFactoryFn>(
 		reinterpret_cast<void *>(GetProcAddress(g_h_dstorage, "DStorageGetFactory")));
@@ -285,19 +295,6 @@ bool EnsureInitializedLocked(ID3D11Device *device)
 	ComPtr<IDXGIAdapter3> adapter3;
 	adapter.As(&adapter3);
 
-	ComPtr<ID3D12Device> d12dev;
-	hr = g_pfn_d3d12_create(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&d12dev));
-	if (FAILED(hr)) {
-		LogMsg("D3D12CreateDevice failed", hr);
-		g_init_failed.store(true, std::memory_order_release);
-		return false;
-	}
-
-	D3D12_FEATURE_DATA_ARCHITECTURE arch = {};
-	bool is_uma = true;
-	if (SUCCEEDED(d12dev->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof(arch))))
-		is_uma = (arch.UMA != FALSE);
-
 	UINT64 budget_bytes = 0;
 	if (adapter3) {
 		DXGI_QUERY_VIDEO_MEMORY_INFO vmi = {};
@@ -308,6 +305,70 @@ bool EnsureInitializedLocked(ID3D11Device *device)
 	DWORD logical_cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
 	if (logical_cpus == 0)
 		logical_cpus = 4;
+
+	bool is_uma = true;
+	D3D11_FEATURE_DATA_D3D11_OPTIONS2 d11_opts2 = {};
+	if (SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &d11_opts2, sizeof(d11_opts2))))
+		is_uma = (d11_opts2.UnifiedMemoryArchitecture != FALSE);
+	else if (adesc.DedicatedVideoMemory > 512ull * 1024ull * 1024ull)
+		is_uma = false;
+
+	const bool single_threaded_d11 = (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) != 0;
+	const bool want_cpu_direct =
+		!single_threaded_d11 &&
+		g_pfn_create_codec != nullptr &&
+		((cfg.cpu_direct_upload > 0) || (cfg.cpu_direct_upload < 0 && is_uma && cfg.gpu_decompression <= 0));
+
+	if (want_cpu_direct) {
+		const uint32_t workers = (cfg.cpu_decompression_threads > 0)
+		                             ? (std::clamp)(cfg.cpu_decompression_threads, 1u, 16u)
+		                             : (std::clamp)(static_cast<uint32_t>(logical_cpus / 2u), 4u, 8u);
+		ComPtr<IDStorageCompressionCodec> sync_codec;
+		if (SUCCEEDED(g_pfn_create_codec(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, 1u, IID_PPV_ARGS(&sync_codec))) && sync_codec) {
+			g_adapter3 = std::move(adapter3);
+			g_game_device = device;
+			g_is_uma = is_uma;
+			g_detected_vram_budget = budget_bytes;
+			g_staging_buffer_bytes = 0;
+			g_cpu_direct_active = true;
+			g_cpu_direct_workers = workers;
+			g_gpu_decomp_active = false;
+			g_effective_soft_cap_bytes = ComputeAutoSoftCapBytes(is_uma, budget_bytes, cfg.vram_soft_cap_mb);
+			{
+				std::lock_guard<std::mutex> sc_lock(g_sync_codec_mutex);
+				g_sync_codec = std::move(sync_codec);
+			}
+			g_initialized.store(true, std::memory_order_release);
+
+			char adapter_utf8[160] = {};
+			WideCharToMultiByte(CP_UTF8, 0, adesc.Description, -1, adapter_utf8, sizeof(adapter_utf8), nullptr, nullptr);
+
+			char init_msg[512];
+			std::snprintf(
+				init_msg, sizeof(init_msg),
+				"Initialized (%s, %s, CPU-Direct native D3D11, workers=%u, budget=%lluMB, softCap=%lluMB, maxTex=%u)",
+				adapter_utf8[0] ? adapter_utf8 : "Unknown GPU",
+				is_uma ? "UMA" : "dGPU",
+				workers,
+				static_cast<unsigned long long>(budget_bytes / (1024ull * 1024ull)),
+				static_cast<unsigned long long>(g_effective_soft_cap_bytes / (1024ull * 1024ull)),
+				cfg.max_texture_size);
+			LogMsg(init_msg);
+			return true;
+		}
+	}
+
+	ComPtr<ID3D12Device> d12dev;
+	hr = g_pfn_d3d12_create(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&d12dev));
+	if (FAILED(hr)) {
+		LogMsg("D3D12CreateDevice failed", hr);
+		g_init_failed.store(true, std::memory_order_release);
+		return false;
+	}
+
+	D3D12_FEATURE_DATA_ARCHITECTURE arch = {};
+	if (SUCCEEDED(d12dev->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof(arch))))
+		is_uma = (arch.UMA != FALSE);
 
 	const uint32_t submit_threads = (cfg.submit_threads > 0) ? (std::clamp)(cfg.submit_threads, 1u, 8u) : 0u;
 	const uint32_t cpu_decomp_threads = (cfg.cpu_decompression_threads > 0)
@@ -447,6 +508,8 @@ bool EnsureInitializedLocked(ID3D11Device *device)
 	g_detected_vram_budget = budget_bytes;
 	g_staging_buffer_bytes = static_cast<UINT64>(staging_mb) * 1024ull * 1024ull;
 	g_gpu_decomp_active = gpu_decomp;
+	g_cpu_direct_active = false;
+	g_cpu_direct_workers = 0;
 	g_effective_soft_cap_bytes = ComputeAutoSoftCapBytes(is_uma, budget_bytes, cfg.vram_soft_cap_mb);
 	g_initialized.store(true, std::memory_order_release);
 
@@ -2036,6 +2099,518 @@ void ProcessBatch(
 		SubmitSubBatchAsync(d12dev.Get(), sub_batch, batch_bytes, staging_bytes, gpu_decomp_active, sub_t0, in_flight, free_events);
 }
 
+bool ReadExactFromHandle(HANDLE h, uint8_t *dst, size_t bytes)
+{
+	size_t done = 0;
+	while (done < bytes) {
+		const DWORD chunk = static_cast<DWORD>((std::min<size_t>)(bytes - done, 64u * 1024u * 1024u));
+		DWORD got = 0;
+		if (!ReadFile(h, dst + done, chunk, &got, nullptr) || got == 0)
+			return false;
+		done += got;
+	}
+	return true;
+}
+
+HRESULT LoadGddsCpuDirect(
+	ID3D11Device *device,
+	const std::wstring &file_path,
+	UINT bind_flags,
+	int color_space_override,
+	IDStorageCompressionCodec *codec,
+	std::vector<uint8_t> &file_buf,
+	std::vector<uint8_t> &decomp_buf,
+	ComPtr<ID3D11Texture2D> &out_tex,
+	UINT64 &out_resident_bytes)
+{
+	out_tex.Reset();
+	out_resident_bytes = 0;
+	if (!device || !codec)
+		return E_INVALIDARG;
+
+	HANDLE h = CreateFileW(file_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+	if (h == INVALID_HANDLE_VALUE)
+		return HRESULT_FROM_WIN32(GetLastError());
+
+	LARGE_INTEGER fsz_li = {};
+	if (!GetFileSizeEx(h, &fsz_li) || fsz_li.QuadPart <= 0) {
+		CloseHandle(h);
+		return E_FAIL;
+	}
+	const uint64_t file_size = static_cast<uint64_t>(fsz_li.QuadPart);
+	const size_t init_read = static_cast<size_t>((std::min<uint64_t>)(file_size, 512u));
+	file_buf.resize(init_read);
+	if (!ReadExactFromHandle(h, file_buf.data(), init_read)) {
+		const HRESULT err = HRESULT_FROM_WIN32(GetLastError());
+		CloseHandle(h);
+		return FAILED(err) ? err : E_FAIL;
+	}
+
+	if (file_buf.size() >= 148 && std::memcmp(file_buf.data(), "GDDS", 4) == 0) {
+		uint32_t stream_count = 0;
+		std::memcpy(&stream_count, file_buf.data() + 124, sizeof(uint32_t));
+		if (stream_count > 0 && stream_count <= kMaxGddsStreams) {
+			const size_t needed = (std::min<size_t>)(static_cast<size_t>(file_size), 148 + static_cast<size_t>(stream_count) * 16 + 16);
+			if (needed > file_buf.size()) {
+				const size_t prev = file_buf.size();
+				file_buf.resize(needed);
+				if (!ReadExactFromHandle(h, file_buf.data() + prev, needed - prev)) {
+					const HRESULT err = HRESULT_FROM_WIN32(GetLastError());
+					CloseHandle(h);
+					return FAILED(err) ? err : E_FAIL;
+				}
+			}
+		}
+	}
+
+	GddsHeaderInfo info;
+	if (!ParseGddsHeader(file_buf, file_size, info)) {
+		CloseHandle(h);
+		return E_FAIL;
+	}
+	if (info.array_size != 1 || info.mips == 0 || info.mips > kMaxMipLevels) {
+		CloseHandle(h);
+		return E_NOTIMPL;
+	}
+
+	const DXGI_FORMAT final_format = ApplyColorSpaceOverride(info.format, color_space_override);
+	const uint32_t elem_bytes = FormatElementBytes(final_format);
+	if (elem_bytes == 0) {
+		CloseHandle(h);
+		return E_NOTIMPL;
+	}
+	const bool is_bc = IsBlockCompressed(final_format);
+
+	struct MipLayoutCpu
+	{
+		uint32_t row_bytes = 0;
+		uint32_t num_rows = 0;
+		uint64_t tight_bytes = 0;
+	};
+	MipLayoutCpu mips[kMaxMipLevels] = {};
+	uint64_t expected_tight_total = 0;
+	for (UINT m = 0; m < info.mips; ++m) {
+		const UINT mw = (std::max)(1u, info.width >> m);
+		const UINT mh = (std::max)(1u, info.height >> m);
+		const uint32_t row_blocks = is_bc ? ((mw + 3u) / 4u) : mw;
+		const uint32_t num_rows = is_bc ? ((mh + 3u) / 4u) : mh;
+		const uint32_t row_bytes = row_blocks * elem_bytes;
+		const uint64_t tight_bytes = static_cast<uint64_t>(row_bytes) * num_rows;
+		mips[m].row_bytes = row_bytes;
+		mips[m].num_rows = num_rows;
+		mips[m].tight_bytes = tight_bytes;
+		expected_tight_total += tight_bytes;
+	}
+
+	struct KeptStream
+	{
+		uint64_t file_offset = 0;
+		uint32_t compressed = 0;
+		uint32_t uncompressed = 0;
+		size_t dst_offset = 0;
+	};
+	std::vector<KeptStream> kept_streams;
+	kept_streams.reserve(info.streams.size());
+
+	UINT skip_mips = 0;
+	UINT eff_w = info.width;
+	UINT eff_h = info.height;
+	UINT eff_mips = info.mips;
+	uint64_t total_decomp_bytes = 0;
+	D3D11_SUBRESOURCE_DATA init_data[kMaxMipLevels] = {};
+
+	if (info.total_uncompressed == expected_tight_total) {
+		const uint32_t max_tex_size = GetConfig().max_texture_size;
+		if (max_tex_size > 0 && info.mips > 1) {
+			while (skip_mips + 1 < info.mips &&
+			       ((info.width >> skip_mips) > max_tex_size || (info.height >> skip_mips) > max_tex_size)) {
+				++skip_mips;
+			}
+		}
+		eff_w = (std::max)(1u, info.width >> skip_mips);
+		eff_h = (std::max)(1u, info.height >> skip_mips);
+		eff_mips = info.mips - skip_mips;
+
+		size_t mip_dst_offsets[kMaxMipLevels] = {};
+		for (UINT m = skip_mips; m < info.mips; ++m) {
+			const UINT dst_m = m - skip_mips;
+			mip_dst_offsets[dst_m] = static_cast<size_t>(total_decomp_bytes);
+			total_decomp_bytes += mips[m].tight_bytes;
+		}
+
+		UINT cur_mip = 0;
+		uint64_t mip_acc = 0;
+		for (const GddsStream &s : info.streams) {
+			while (cur_mip < info.mips && mip_acc >= mips[cur_mip].tight_bytes) {
+				mip_acc = 0;
+				++cur_mip;
+			}
+			if (cur_mip >= info.mips) {
+				CloseHandle(h);
+				return E_FAIL;
+			}
+			const MipLayoutCpu &ml = mips[cur_mip];
+			if (s.uncompressed > ml.tight_bytes - mip_acc || ml.row_bytes == 0 ||
+			    (mip_acc % ml.row_bytes) != 0 || (s.uncompressed % ml.row_bytes) != 0) {
+				CloseHandle(h);
+				return E_FAIL;
+			}
+			if (cur_mip >= skip_mips) {
+				const UINT dst_m = cur_mip - skip_mips;
+				kept_streams.push_back({s.offset, s.compressed, s.uncompressed, mip_dst_offsets[dst_m] + static_cast<size_t>(mip_acc)});
+			}
+			mip_acc += s.uncompressed;
+			if (mip_acc == ml.tight_bytes) {
+				mip_acc = 0;
+				++cur_mip;
+			}
+		}
+		if (cur_mip != info.mips || mip_acc != 0 || kept_streams.empty()) {
+			CloseHandle(h);
+			return E_FAIL;
+		}
+		out_resident_bytes = total_decomp_bytes;
+	} else if (info.mips == 1 && mips[0].num_rows > 0) {
+		const uint32_t row_pitch = (mips[0].row_bytes + 255u) & ~255u;
+		const uint64_t full_pitched = static_cast<uint64_t>(row_pitch) * mips[0].num_rows;
+		const uint64_t min_pitched = static_cast<uint64_t>(row_pitch) * (mips[0].num_rows - 1u) + mips[0].row_bytes;
+		if (info.total_uncompressed != full_pitched && info.total_uncompressed != min_pitched) {
+			CloseHandle(h);
+			return E_FAIL;
+		}
+		total_decomp_bytes = info.total_uncompressed;
+		uint64_t acc = 0;
+		for (const GddsStream &s : info.streams) {
+			kept_streams.push_back({s.offset, s.compressed, s.uncompressed, static_cast<size_t>(acc)});
+			acc += s.uncompressed;
+		}
+		out_resident_bytes = expected_tight_total;
+	} else {
+		CloseHandle(h);
+		return E_FAIL;
+	}
+
+	uint64_t min_off = kept_streams[0].file_offset;
+	uint64_t max_end = kept_streams[0].file_offset + kept_streams[0].compressed;
+	for (const KeptStream &ks : kept_streams) {
+		if (ks.file_offset < min_off)
+			min_off = ks.file_offset;
+		if (ks.file_offset + ks.compressed > max_end)
+			max_end = ks.file_offset + ks.compressed;
+	}
+
+	const uint64_t span = max_end - min_off;
+	LARGE_INTEGER seek_li = {};
+	seek_li.QuadPart = static_cast<LONGLONG>(min_off);
+	if (span == 0 || !SetFilePointerEx(h, seek_li, nullptr, FILE_BEGIN)) {
+		CloseHandle(h);
+		return E_FAIL;
+	}
+	if (file_buf.size() < span)
+		file_buf.resize(static_cast<size_t>(span));
+	const bool read_ok = ReadExactFromHandle(h, file_buf.data(), static_cast<size_t>(span));
+	const HRESULT read_err = read_ok ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+	CloseHandle(h);
+	if (!read_ok)
+		return FAILED(read_err) ? read_err : E_FAIL;
+
+	if (decomp_buf.size() < total_decomp_bytes)
+		decomp_buf.resize(static_cast<size_t>(total_decomp_bytes));
+
+	for (const KeptStream &ks : kept_streams) {
+		size_t got = 0;
+		HRESULT hr = codec->DecompressBuffer(
+			file_buf.data() + static_cast<size_t>(ks.file_offset - min_off),
+			ks.compressed,
+			decomp_buf.data() + ks.dst_offset,
+			ks.uncompressed,
+			&got);
+		if (FAILED(hr) || got != ks.uncompressed)
+			return FAILED(hr) ? hr : E_FAIL;
+	}
+
+	if (info.total_uncompressed == expected_tight_total) {
+		size_t cur_off = 0;
+		for (UINT dst_m = 0; dst_m < eff_mips; ++dst_m) {
+			const MipLayoutCpu &ml = mips[skip_mips + dst_m];
+			init_data[dst_m].pSysMem = decomp_buf.data() + cur_off;
+			init_data[dst_m].SysMemPitch = ml.row_bytes;
+			init_data[dst_m].SysMemSlicePitch = static_cast<UINT>(ml.tight_bytes);
+			cur_off += static_cast<size_t>(ml.tight_bytes);
+		}
+	} else {
+		const uint32_t row_pitch = (mips[0].row_bytes + 255u) & ~255u;
+		init_data[0].pSysMem = decomp_buf.data();
+		init_data[0].SysMemPitch = row_pitch;
+		init_data[0].SysMemSlicePitch = static_cast<UINT>(info.total_uncompressed);
+	}
+
+	const D3D11_TEXTURE2D_DESC desc = MakeTexture2DDesc(eff_w, eff_h, eff_mips, final_format, bind_flags);
+	return device->CreateTexture2D(&desc, init_data, &out_tex);
+}
+
+HRESULT LoadDdsCpuDirect(
+	ID3D11Device *device,
+	const std::wstring &file_path,
+	UINT bind_flags,
+	int color_space_override,
+	std::vector<uint8_t> &decomp_buf,
+	ComPtr<ID3D11Texture2D> &out_tex,
+	UINT64 &out_resident_bytes)
+{
+	out_tex.Reset();
+	out_resident_bytes = 0;
+	if (!device)
+		return E_INVALIDARG;
+
+	HANDLE h = CreateFileW(file_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+	if (h == INVALID_HANDLE_VALUE)
+		return HRESULT_FROM_WIN32(GetLastError());
+
+	LARGE_INTEGER fsz_li = {};
+	if (!GetFileSizeEx(h, &fsz_li) || fsz_li.QuadPart <= 0) {
+		CloseHandle(h);
+		return E_FAIL;
+	}
+	const uint64_t file_size = static_cast<uint64_t>(fsz_li.QuadPart);
+	const size_t hdr_bytes = static_cast<size_t>((std::min<uint64_t>)(file_size, 512u));
+	std::vector<uint8_t> hdr_buf(hdr_bytes);
+	if (!ReadExactFromHandle(h, hdr_buf.data(), hdr_bytes)) {
+		const HRESULT err = HRESULT_FROM_WIN32(GetLastError());
+		CloseHandle(h);
+		return FAILED(err) ? err : E_FAIL;
+	}
+
+	DdsParsedInfo info;
+	if (!ParseStandard2dDds(hdr_buf, info)) {
+		CloseHandle(h);
+		return E_NOTIMPL;
+	}
+
+	const DXGI_FORMAT final_format = ApplyColorSpaceOverride(info.format, color_space_override);
+	const bool is_bc = IsBlockCompressed(final_format);
+	const uint32_t elem_bytes = FormatElementBytes(final_format);
+	if (elem_bytes == 0) {
+		CloseHandle(h);
+		return E_NOTIMPL;
+	}
+
+	const uint32_t max_tex_size = GetConfig().max_texture_size;
+	UINT skip_mips = 0;
+	if (max_tex_size > 0 && info.mips > 1) {
+		while (skip_mips + 1 < info.mips &&
+		       ((info.width >> skip_mips) > max_tex_size || (info.height >> skip_mips) > max_tex_size)) {
+			++skip_mips;
+		}
+	}
+	const UINT eff_w = (std::max)(1u, info.width >> skip_mips);
+	const UINT eff_h = (std::max)(1u, info.height >> skip_mips);
+	const UINT eff_mips = info.mips - skip_mips;
+
+	D3D11_SUBRESOURCE_DATA init_data[kMaxMipLevels] = {};
+	uint64_t cur_offset = info.data_offset;
+	uint64_t read_start_offset = 0;
+	uint64_t total_kept_bytes = 0;
+
+	struct KeptMipCpu { uint32_t row_bytes; uint64_t mip_bytes; };
+	KeptMipCpu kept_mips[kMaxMipLevels] = {};
+
+	for (UINT m = 0; m < info.mips; ++m) {
+		const UINT mw = (std::max)(1u, info.width >> m);
+		const UINT mh = (std::max)(1u, info.height >> m);
+		const uint32_t row_blocks = is_bc ? ((mw + 3u) / 4u) : mw;
+		const uint32_t num_rows = is_bc ? ((mh + 3u) / 4u) : mh;
+		const uint32_t row_bytes = row_blocks * elem_bytes;
+		const uint64_t mip_bytes = static_cast<uint64_t>(row_bytes) * num_rows;
+
+		if (cur_offset + mip_bytes > file_size) {
+			CloseHandle(h);
+			return E_FAIL;
+		}
+		if (m >= skip_mips) {
+			if (m == skip_mips)
+				read_start_offset = cur_offset;
+			const UINT dst_m = m - skip_mips;
+			kept_mips[dst_m].row_bytes = row_bytes;
+			kept_mips[dst_m].mip_bytes = mip_bytes;
+			total_kept_bytes += mip_bytes;
+		}
+		cur_offset += mip_bytes;
+	}
+
+	if (total_kept_bytes == 0) {
+		CloseHandle(h);
+		return E_FAIL;
+	}
+
+	LARGE_INTEGER seek_li = {};
+	seek_li.QuadPart = static_cast<LONGLONG>(read_start_offset);
+	if (!SetFilePointerEx(h, seek_li, nullptr, FILE_BEGIN)) {
+		CloseHandle(h);
+		return E_FAIL;
+	}
+	if (decomp_buf.size() < total_kept_bytes)
+		decomp_buf.resize(static_cast<size_t>(total_kept_bytes));
+	const bool read_ok = ReadExactFromHandle(h, decomp_buf.data(), static_cast<size_t>(total_kept_bytes));
+	const HRESULT read_err = read_ok ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+	CloseHandle(h);
+	if (!read_ok)
+		return FAILED(read_err) ? read_err : E_FAIL;
+
+	size_t mem_off = 0;
+	for (UINT dst_m = 0; dst_m < eff_mips; ++dst_m) {
+		init_data[dst_m].pSysMem = decomp_buf.data() + mem_off;
+		init_data[dst_m].SysMemPitch = kept_mips[dst_m].row_bytes;
+		init_data[dst_m].SysMemSlicePitch = static_cast<UINT>(kept_mips[dst_m].mip_bytes);
+		mem_off += static_cast<size_t>(kept_mips[dst_m].mip_bytes);
+	}
+
+	out_resident_bytes = total_kept_bytes;
+	const D3D11_TEXTURE2D_DESC desc = MakeTexture2DDesc(eff_w, eff_h, eff_mips, final_format, bind_flags);
+	return device->CreateTexture2D(&desc, init_data, &out_tex);
+}
+
+void ProcessOneCpuDirectItem(
+	AsyncWorkItem &item,
+	IDStorageCompressionCodec *codec,
+	std::vector<uint8_t> &file_buf,
+	std::vector<uint8_t> &decomp_buf)
+{
+	if (item.is_warmup) {
+		std::lock_guard<std::mutex> state_lock(g_state_mutex);
+		EnsureInitializedLocked(item.device);
+		return;
+	}
+	if (!item.job || item.job->cancelled.load(std::memory_order_acquire))
+		return;
+
+	item.job->state.store(AsyncJobState::LOADING, std::memory_order_release);
+
+	if (item.misc_flags != 0 || !item.device) {
+		FinishJobFromError(item.job, E_NOTIMPL);
+		return;
+	}
+
+	if (!g_initialized.load(std::memory_order_acquire)) {
+		std::lock_guard<std::mutex> state_lock(g_state_mutex);
+		if (!EnsureInitializedLocked(item.device)) {
+			FinishJobFromError(item.job, E_NOTIMPL);
+			return;
+		}
+	}
+
+	if (item.tier != AsyncPreloadTier::ON_DEMAND) {
+		bool vram_high = false;
+		{
+			std::lock_guard<std::mutex> state_lock(g_state_mutex);
+			vram_high = IsVramHighForPreloadStateLocked(item.tier);
+		}
+		if (vram_high) {
+			item.job->hr = E_PENDING;
+			item.job->state.store(AsyncJobState::DEFERRED, std::memory_order_release);
+			return;
+		}
+	}
+
+	const auto t0 = std::chrono::steady_clock::now();
+	ComPtr<ID3D11Texture2D> tex;
+	UINT64 resident_bytes = 0;
+	bool is_gdds = false;
+	bool used_shadow_gdds = false;
+	HRESULT hr = E_NOTIMPL;
+
+	if (HasExtensionNoCase(item.filename, L".gdds")) {
+		is_gdds = true;
+		hr = LoadGddsCpuDirect(item.device, item.filename, item.bind_flags, item.color_space_override, codec, file_buf, decomp_buf, tex, resident_bytes);
+	} else if (HasExtensionNoCase(item.filename, L".dds")) {
+		std::wstring shadow_gdds;
+		if (TryResolveShadowGdds(item.filename, shadow_gdds)) {
+			hr = LoadGddsCpuDirect(item.device, shadow_gdds, item.bind_flags, item.color_space_override, codec, file_buf, decomp_buf, tex, resident_bytes);
+			if (SUCCEEDED(hr)) {
+				is_gdds = true;
+				used_shadow_gdds = true;
+			}
+		}
+		if (!used_shadow_gdds) {
+			if (GetConfig().gdds_only)
+				hr = E_NOTIMPL;
+			else
+				hr = LoadDdsCpuDirect(item.device, item.filename, item.bind_flags, item.color_space_override, decomp_buf, tex, resident_bytes);
+		}
+	}
+
+	if (FAILED(hr) || !tex) {
+		FinishJobFromError(item.job, FAILED(hr) ? hr : E_FAIL);
+		return;
+	}
+
+	if (item.job->cancelled.load(std::memory_order_acquire))
+		return;
+
+	const uint64_t elapsed_us = static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+
+	item.job->resource = tex;
+	item.job->fence_value = 0;
+	item.job->byte_size = resident_bytes;
+	item.job->hr = S_OK;
+	item.job->state.store(AsyncJobState::READY, std::memory_order_release);
+
+	g_stats.textures_loaded.fetch_add(1, std::memory_order_relaxed);
+	if (is_gdds)
+		g_stats.gdds_loaded.fetch_add(1, std::memory_order_relaxed);
+	else
+		g_stats.dds_loaded.fetch_add(1, std::memory_order_relaxed);
+	if (used_shadow_gdds)
+		g_stats.shadow_gdds_hits.fetch_add(1, std::memory_order_relaxed);
+	g_stats.batches_submitted.fetch_add(1, std::memory_order_relaxed);
+	g_stats.total_bytes_loaded.fetch_add(resident_bytes, std::memory_order_relaxed);
+	g_stats.total_load_us.fetch_add(elapsed_us, std::memory_order_relaxed);
+}
+
+void CpuDirectWorkerLoop()
+{
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
+	ComPtr<IDStorageCompressionCodec> codec;
+	if (g_pfn_create_codec)
+		g_pfn_create_codec(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, 1u, IID_PPV_ARGS(&codec));
+
+	std::vector<uint8_t> file_buf;
+	std::vector<uint8_t> decomp_buf;
+
+	for (;;) {
+		AsyncWorkItem item;
+		bool have_item = false;
+		bool should_exit = false;
+		{
+			std::unique_lock<std::mutex> lock(g_queue_mutex);
+			g_queue_cv.wait(lock, []() {
+				return g_worker_stop || !g_q_ondemand.empty() || !g_q_priority.empty() || !g_q_scene.empty();
+			});
+
+			auto pop_one = [&](std::deque<AsyncWorkItem> &q) -> bool {
+				while (!q.empty()) {
+					item = std::move(q.front());
+					q.pop_front();
+					if (item.is_warmup || (item.job && !item.job->cancelled.load(std::memory_order_acquire)))
+						return true;
+				}
+				return false;
+			};
+
+			have_item = pop_one(g_q_ondemand) || pop_one(g_q_priority) || pop_one(g_q_scene);
+			if (!have_item && g_worker_stop && g_q_ondemand.empty() && g_q_priority.empty() && g_q_scene.empty())
+				should_exit = true;
+		}
+
+		if (should_exit)
+			break;
+		if (have_item)
+			ProcessOneCpuDirectItem(item, codec.Get(), file_buf, decomp_buf);
+	}
+}
+
 bool PopFromQueue(std::deque<AsyncWorkItem> &q, std::vector<AsyncWorkItem> &batch, bool &only_preload_so_far)
 {
 	while (!q.empty() && batch.size() < kMaxAsyncBatchSize) {
@@ -2100,6 +2675,64 @@ void AsyncWorkerLoop()
 			break;
 
 		if (!batch.empty()) {
+			bool cpu_direct_mode = false;
+			{
+				ID3D11Device *first_dev = nullptr;
+				for (const AsyncWorkItem &it : batch) {
+					if (it.device) {
+						first_dev = it.device;
+						break;
+					}
+				}
+				std::lock_guard<std::mutex> state_lock(g_state_mutex);
+				for (const AsyncWorkItem &it : batch) {
+					if (it.is_warmup)
+						EnsureInitializedLocked(it.device);
+				}
+				if (first_dev)
+					EnsureInitializedLocked(first_dev);
+				cpu_direct_mode = g_cpu_direct_active;
+			}
+
+			if (cpu_direct_mode) {
+				uint32_t worker_cnt = 1;
+				{
+					std::lock_guard<std::mutex> state_lock(g_state_mutex);
+					worker_cnt = g_cpu_direct_workers;
+				}
+				{
+					std::lock_guard<std::mutex> qlock(g_queue_mutex);
+					for (auto rit = batch.rbegin(); rit != batch.rend(); ++rit) {
+						if (rit->is_warmup || !rit->job || rit->job->cancelled.load(std::memory_order_acquire))
+							continue;
+						switch (rit->tier) {
+						case AsyncPreloadTier::ON_DEMAND:
+							g_q_ondemand.push_front(std::move(*rit));
+							break;
+						case AsyncPreloadTier::PRIORITY_PRELOAD:
+							g_q_priority.push_front(std::move(*rit));
+							break;
+						case AsyncPreloadTier::SCENE_PRELOAD:
+						default:
+							g_q_scene.push_front(std::move(*rit));
+							break;
+						}
+					}
+					if (!g_worker_stop && g_extra_workers.empty() && worker_cnt > 1) {
+						for (uint32_t w = 1; w < worker_cnt; ++w)
+							g_extra_workers.emplace_back(CpuDirectWorkerLoop);
+					}
+				}
+				g_queue_cv.notify_all();
+				for (HANDLE ev : free_events) {
+					if (ev)
+						CloseHandle(ev);
+				}
+				free_events.clear();
+				CpuDirectWorkerLoop();
+				return;
+			}
+
 			ProcessBatch(batch, in_flight, free_events);
 			continue;
 		}
@@ -2244,12 +2877,36 @@ HRESULT CreateGddsTextureFromFileEx(
 
 	ComPtr<ID3D12Device> d12dev;
 	ComPtr<IDStorageFactory> ds_factory;
+	ComPtr<IDStorageCompressionCodec> sync_codec;
+	bool use_cpu_direct = false;
 	{
 		std::lock_guard<std::mutex> state_lock(g_state_mutex);
 		if (!EnsureInitializedLocked(device))
 			return E_FAIL;
+		use_cpu_direct = g_cpu_direct_active;
 		d12dev = g_d12dev;
 		ds_factory = g_ds_factory;
+	}
+
+	if (use_cpu_direct) {
+		std::lock_guard<std::mutex> sc_lock(g_sync_codec_mutex);
+		sync_codec = g_sync_codec;
+		if (!sync_codec)
+			return E_FAIL;
+		ComPtr<ID3D11Texture2D> tex;
+		UINT64 resident_bytes = 0;
+		std::vector<uint8_t> file_buf, decomp_buf;
+		HRESULT hr = LoadGddsCpuDirect(device, filename, bind_flags, color_space_override, sync_codec.Get(), file_buf, decomp_buf, tex, resident_bytes);
+		if (FAILED(hr) || !tex)
+			return FAILED(hr) ? hr : E_FAIL;
+		const uint64_t elapsed_us = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+		g_stats.textures_loaded.fetch_add(1, std::memory_order_relaxed);
+		g_stats.gdds_loaded.fetch_add(1, std::memory_order_relaxed);
+		g_stats.total_bytes_loaded.fetch_add(resident_bytes, std::memory_order_relaxed);
+		g_stats.total_load_us.fetch_add(elapsed_us, std::memory_order_relaxed);
+		*out_resource = tex.Detach();
+		return S_OK;
 	}
 
 	PreparedTexture pt;
@@ -2319,12 +2976,57 @@ HRESULT CreateDdsTextureFromFileEx(
 
 	ComPtr<ID3D12Device> d12dev;
 	ComPtr<IDStorageFactory> ds_factory;
+	ComPtr<IDStorageCompressionCodec> sync_codec;
+	bool use_cpu_direct = false;
 	{
 		std::lock_guard<std::mutex> state_lock(g_state_mutex);
 		if (!EnsureInitializedLocked(device))
 			return E_FAIL;
+		use_cpu_direct = g_cpu_direct_active;
 		d12dev = g_d12dev;
 		ds_factory = g_ds_factory;
+	}
+
+	if (use_cpu_direct) {
+		ComPtr<ID3D11Texture2D> tex;
+		UINT64 resident_bytes = 0;
+		bool is_gdds = false;
+		bool used_shadow_gdds = false;
+		HRESULT hr = E_NOTIMPL;
+		std::wstring shadow_gdds;
+		if (TryResolveShadowGdds(item.filename, shadow_gdds)) {
+			std::lock_guard<std::mutex> sc_lock(g_sync_codec_mutex);
+			sync_codec = g_sync_codec;
+			if (sync_codec) {
+				std::vector<uint8_t> file_buf, decomp_buf;
+				hr = LoadGddsCpuDirect(device, shadow_gdds, bind_flags, color_space_override, sync_codec.Get(), file_buf, decomp_buf, tex, resident_bytes);
+				if (SUCCEEDED(hr) && tex) {
+					is_gdds = true;
+					used_shadow_gdds = true;
+				}
+			}
+		}
+		if (!used_shadow_gdds) {
+			if (GetConfig().gdds_only)
+				return E_NOTIMPL;
+			std::vector<uint8_t> decomp_buf;
+			hr = LoadDdsCpuDirect(device, item.filename, bind_flags, color_space_override, decomp_buf, tex, resident_bytes);
+		}
+		if (FAILED(hr) || !tex)
+			return FAILED(hr) ? hr : E_FAIL;
+		const uint64_t elapsed_us = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+		g_stats.textures_loaded.fetch_add(1, std::memory_order_relaxed);
+		if (is_gdds)
+			g_stats.gdds_loaded.fetch_add(1, std::memory_order_relaxed);
+		else
+			g_stats.dds_loaded.fetch_add(1, std::memory_order_relaxed);
+		if (used_shadow_gdds)
+			g_stats.shadow_gdds_hits.fetch_add(1, std::memory_order_relaxed);
+		g_stats.total_bytes_loaded.fetch_add(resident_bytes, std::memory_order_relaxed);
+		g_stats.total_load_us.fetch_add(elapsed_us, std::memory_order_relaxed);
+		*out_resource = tex.Detach();
+		return S_OK;
 	}
 
 	PreparedTexture pt;
@@ -2508,6 +3210,7 @@ void Shutdown()
 	LogStatsSummary();
 
 	std::thread worker_to_join;
+	std::vector<std::thread> extra_workers_to_join;
 	{
 		std::lock_guard<std::mutex> qlock(g_queue_mutex);
 		auto drain_queue = [](std::deque<AsyncWorkItem> &q) {
@@ -2541,12 +3244,23 @@ void Shutdown()
 
 	{
 		std::lock_guard<std::mutex> qlock(g_queue_mutex);
+		extra_workers_to_join = std::move(g_extra_workers);
+		g_extra_workers.clear();
 		if (g_queue_wake_event) {
 			CloseHandle(g_queue_wake_event);
 			g_queue_wake_event = nullptr;
 		}
 	}
+	g_queue_cv.notify_all();
+	for (auto &ew : extra_workers_to_join) {
+		if (ew.joinable())
+			ew.join();
+	}
 
+	{
+		std::lock_guard<std::mutex> sc_lock(g_sync_codec_mutex);
+		g_sync_codec.Reset();
+	}
 	std::scoped_lock locks(g_state_mutex, g_submit_mutex);
 	g_tail_scratch.clear();
 	g_tail_scratch.shrink_to_fit();
@@ -2573,6 +3287,8 @@ void Shutdown()
 	g_detected_vram_budget = 0;
 	g_staging_buffer_bytes = 32ull * 1024ull * 1024ull;
 	g_gpu_decomp_active = false;
+	g_cpu_direct_active = false;
+	g_cpu_direct_workers = 0;
 	g_init_failed.store(false, std::memory_order_release);
 	g_initialized.store(false, std::memory_order_release);
 }

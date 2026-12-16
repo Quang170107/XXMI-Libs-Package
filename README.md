@@ -38,7 +38,7 @@ XXMI DLL significantly extends the original 3DMigoto INI scripting system with n
 
 This fork integrates Microsoft DirectStorage (`dstorage.dll` / `dstoragecore.dll`) for asynchronous NVMe texture streaming and GDeflate decompression:
 
-- **Async & Multi-Mip Pipelining:** Streams single-mip and multi-mip 2D `.dds` / `.gdds` textures using an in-flight ring (`kMaxInFlightBatches = 3`) with reusable OS events and GPU fence sync (plus hybrid D3D11/D3D12 shared-handle zero-copy and memory-staged fallback for formats like `BC7_UNORM` and tail mips).
+- **Async & Multi-Mip Pipelining + UMA CPU-Direct Mode:** Streams single-mip and multi-mip 2D `.dds` / `.gdds` textures. On discrete GPUs (or when `cpu_direct_upload = 0`), uses D3D12 DirectStorage (`kMaxInFlightBatches = 3` ring, reusable events, staging-budget pacing, and hybrid shared-handle/staged uploads). On UMA iGPUs (`cpu_direct_upload = -1` when `gpu_decompression <= 0`), uses a multi-threaded CPU-Direct GDeflate + native `ID3D11Device::CreateTexture2D` pool so multi-core CPUs handle parallel I/O, decompression, and tiling with zero D3D12/staging overhead.
 - **Zero-INI Shadow `.gdds` & `gdds_only` Mode:** When `prefer_shadow_gdds = true` (default), requesting `texture.dds` resolves to a sibling `texture.gdds` at INI parse time (as well as load time), so `.dds` files in `Mods/` can be safely deleted after packing without modifying mod `.ini` files. Setting `gdds_only = true` restricts DirectStorage strictly to `.gdds` assets (raw `.dds` falls back directly to DirectXTK).
 - **Mip-Skipping (`max_texture_size`) & Hardware Auto-Profiling:** Optionally caps max uploaded mip dimension (e.g. `max_texture_size = 2048`) by skipping top mip levels on mipmapped textures to save UMA/VRAM bandwidth, alongside automatic UMA/dGPU detection and LRU idle eviction.
 
@@ -56,6 +56,8 @@ max_texture_size = 0
 staging_buffer_mb = 0
 ; -1 = auto (GPU on dGPU, CPU on UMA iGPU), 0 = CPU only, 1 = force GPU decompression
 gpu_decompression = -1
+; -1 = auto (ON on UMA when gpu_decompression <= 0), 0 = D3D12 DirectStorage, 1 = force CPU-Direct native D3D11
+cpu_direct_upload = -1
 ; 0 = auto
 cpu_decompression_threads = 0
 submit_threads = 0

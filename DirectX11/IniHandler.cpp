@@ -5064,6 +5064,7 @@ void LoadConfigFile()
 		ds_cfg.max_texture_size = static_cast<uint32_t>((std::max)(0, GetIniInt(L"DirectStorage", L"max_texture_size", 0, NULL)));
 		ds_cfg.staging_buffer_mb = static_cast<uint32_t>((std::max)(0, GetIniInt(L"DirectStorage", L"staging_buffer_mb", 0, NULL)));
 		ds_cfg.gpu_decompression = GetIniInt(L"DirectStorage", L"gpu_decompression", -1, NULL);
+		ds_cfg.cpu_direct_upload = GetIniInt(L"DirectStorage", L"cpu_direct_upload", -1, NULL);
 		ds_cfg.cpu_decompression_threads = static_cast<uint32_t>((std::max)(0, GetIniInt(L"DirectStorage", L"cpu_decompression_threads", 0, NULL)));
 		ds_cfg.submit_threads = static_cast<uint32_t>((std::max)(0, GetIniInt(L"DirectStorage", L"submit_threads", 0, NULL)));
 		ds_cfg.vram_soft_cap_mb = static_cast<uint32_t>((std::max)(0, GetIniInt(L"DirectStorage", L"vram_soft_cap_mb", 0, NULL)));
