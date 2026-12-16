@@ -36,7 +36,7 @@ constexpr uint32_t kMaxDStorageChunkBytes = 8u * 1024u * 1024u;
 constexpr uint32_t kDStorageQueueCapacity = 2048u;
 constexpr size_t kMaxRequestsPerSubmit = 1024u;
 constexpr DWORD kDStorageTimeoutMs = 30000u;
-constexpr size_t kMaxAsyncBatchSize = 16u;
+constexpr size_t kMaxAsyncBatchSize = 24u;
 constexpr uint32_t kPriorityPreloadVramPct = 80u;
 constexpr uint32_t kScenePreloadVramPct = 65u;
 constexpr uint32_t kMaxMipLevels = 16u;
@@ -925,8 +925,20 @@ HRESULT PrepareGdds(
 {
 	std::vector<uint8_t> header_buf;
 	uint64_t file_size = 0;
-	if (!ReadFilePrefix(file_path.c_str(), 16384, header_buf, file_size))
+	if (!ReadFilePrefix(file_path.c_str(), 512, header_buf, file_size))
 		return HRESULT_FROM_WIN32(GetLastError());
+
+	if (header_buf.size() >= 148 && std::memcmp(header_buf.data(), "GDDS", 4) == 0) {
+		uint32_t stream_count = 0;
+		std::memcpy(&stream_count, header_buf.data() + 124, sizeof(uint32_t));
+		if (stream_count > 0 && stream_count <= kMaxGddsStreams) {
+			const size_t needed = 148 + static_cast<size_t>(stream_count) * 16 + 16;
+			if (needed > header_buf.size()) {
+				if (!ReadFilePrefix(file_path.c_str(), needed, header_buf, file_size))
+					return HRESULT_FROM_WIN32(GetLastError());
+			}
+		}
+	}
 
 	GddsHeaderInfo info;
 	if (!ParseGddsHeader(header_buf, file_size, info))
@@ -1545,9 +1557,15 @@ void SubmitSubBatch(ID3D12Device *d12dev, std::vector<PreparedTexture> &sub_batc
 		const uint64_t total_us = static_cast<uint64_t>(
 			std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - batch_t0).count());
 		const uint64_t per_tex_us = sub_batch.empty() ? 0 : (total_us / sub_batch.size());
+		size_t gdds_cnt = 0;
+		size_t dds_cnt = 0;
 		for (PreparedTexture &pt : sub_batch) {
 			if (pt.item.job->cancelled.load(std::memory_order_acquire))
 				continue;
+			if (pt.is_gdds)
+				++gdds_cnt;
+			else
+				++dds_cnt;
 			pt.item.job->resource = pt.d11;
 			pt.item.job->fence_value = pt.is_mem_dest ? 0 : fence_val;
 			pt.item.job->byte_size = pt.resident_bytes;
@@ -1556,8 +1574,8 @@ void SubmitSubBatch(ID3D12Device *d12dev, std::vector<PreparedTexture> &sub_batc
 			RecordLoadSuccessStats(pt, per_tex_us);
 		}
 		const double ms = static_cast<double>(total_us) / 1000.0;
-		char msg[160];
-		std::snprintf(msg, sizeof(msg), "Async batch loaded %zu texture(s) in %.2f ms", sub_batch.size(), ms);
+		char msg[192];
+		std::snprintf(msg, sizeof(msg), "Async batch loaded %zu texture(s) [gdds=%zu, dds=%zu] in %.2f ms", sub_batch.size(), gdds_cnt, dds_cnt, ms);
 		LogMsg(msg);
 		return;
 	}
@@ -1691,8 +1709,12 @@ void ProcessBatch(std::vector<AsyncWorkItem> &batch)
 						pt.item = item;
 					}
 				}
-				if (!pt.used_shadow_gdds)
-					hr = PrepareDds(item, d12dev.Get(), ds_factory.Get(), pt);
+				if (!pt.used_shadow_gdds) {
+					if (GetConfig().gdds_only)
+						hr = E_NOTIMPL;
+					else
+						hr = PrepareDds(item, d12dev.Get(), ds_factory.Get(), pt);
+				}
 			}
 
 			if (FAILED(hr) || pt.requests.empty()) {
@@ -1780,7 +1802,7 @@ void AsyncWorkerLoop()
 			pop_all_tiers();
 
 			if (!g_worker_stop && !batch.empty() && only_preload_so_far && batch.size() < kMaxAsyncBatchSize && g_q_ondemand.empty()) {
-				g_queue_cv.wait_for(lock, std::chrono::milliseconds(2), [&]() {
+				g_queue_cv.wait_for(lock, std::chrono::milliseconds(1), [&]() {
 					const size_t queued = g_q_ondemand.size() + g_q_priority.size() + g_q_scene.size();
 					return g_worker_stop || !g_q_ondemand.empty() || queued + batch.size() >= kMaxAsyncBatchSize;
 				});
@@ -1986,8 +2008,11 @@ HRESULT CreateDdsTextureFromFileEx(
 			pt.item = item;
 		}
 	}
-	if (!pt.used_shadow_gdds)
+	if (!pt.used_shadow_gdds) {
+		if (GetConfig().gdds_only)
+			return E_NOTIMPL;
 		hr = PrepareDds(item, d12dev.Get(), ds_factory.Get(), pt);
+	}
 
 	if (FAILED(hr) || pt.requests.empty())
 		return FAILED(hr) ? hr : E_FAIL;

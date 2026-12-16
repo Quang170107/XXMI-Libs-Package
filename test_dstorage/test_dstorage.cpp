@@ -620,6 +620,44 @@ static bool RunSelfTest(ID3D11Device *dev, ID3D11DeviceContext *ctx)
 
 	ok = ok && TestShadowGddsAutoResolution(dev, ctx, p_shadow_dds.c_str(), p_shadow_gdds.c_str());
 
+	std::printf("\n--- Testing gdds_only Mode (Standalone .gdds after deleting .dds) ---\n");
+	{
+		ComPtr<ID3D11Resource> ref_tk;
+		if (FAILED(DirectX::CreateDDSTextureFromFileEx(
+				dev, p_shadow_dds.c_str(), 0, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0,
+				DirectX::DDS_LOADER_DEFAULT, &ref_tk, nullptr, nullptr))) {
+			std::printf("FAIL: Could not create DirectXTK reference before deleting .dds\n");
+			ok = false;
+		} else {
+			DeleteFileW(p_shadow_dds.c_str());
+			auto cfg = DirectStorageLoader::GetConfig();
+			cfg.gdds_only = true;
+			DirectStorageLoader::SetConfig(cfg);
+
+			ComPtr<ID3D11Resource> res_gdds_only;
+			HRESULT hr_go = DirectStorageLoader::CreateGddsTextureFromFileEx(
+				dev, p_shadow_gdds.c_str(), D3D11_BIND_SHADER_RESOURCE, 0, 0, &res_gdds_only);
+			if (FAILED(hr_go) || !CompareResourceVsDirectXTK(dev, ctx, res_gdds_only.Get(), ref_tk.Get(), "GddsOnly")) {
+				std::printf("FAIL: Standalone .gdds load failed under gdds_only=true (hr=0x%08X)\n", static_cast<unsigned>(hr_go));
+				ok = false;
+			} else {
+				ComPtr<ID3D11Resource> res_raw_dds;
+				HRESULT hr_raw = DirectStorageLoader::CreateDdsTextureFromFileEx(
+					dev, p_bc7_9mips.c_str(), D3D11_BIND_SHADER_RESOURCE, 0, 0, &res_raw_dds);
+				if (hr_raw != E_NOTIMPL) {
+					std::printf("FAIL: Raw .dds without shadow .gdds returned 0x%08X instead of E_NOTIMPL under gdds_only=true\n",
+					            static_cast<unsigned>(hr_raw));
+					ok = false;
+				} else {
+					std::printf("PASS: gdds_only=true loaded standalone .gdds (100%% byte-identical) and bypassed raw .dds!\n");
+				}
+			}
+			cfg.gdds_only = false;
+			DirectStorageLoader::SetConfig(cfg);
+			WriteSyntheticDds(p_shadow_dds.c_str(), 256, 256, 9, DXGI_FORMAT_BC7_UNORM, true, 0, 606);
+		}
+	}
+
 	const wchar_t *batch_paths[] = {
 		p_rgba_1mip.c_str(),
 		p_bc7_9mips.c_str(),

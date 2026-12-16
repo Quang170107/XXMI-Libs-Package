@@ -2177,25 +2177,53 @@ static CustomResource* ParseResourceSection(const wchar_t* section_name, const w
 	if (GetIniStringAndLog(section_name, L"filename", 0, setting, MAX_PATH)) {
 		// If this section was not in the main d3dx.ini, look
 		// for a file relative to the config it came from
-		// first, then try relative to the 3DMigoto directory:
+		// first, then try relative to the 3DMigoto directory.
+		// When prefer_shadow_gdds is enabled, prefer a sibling .gdds
+		// directly at INI parse time so .dds files can be omitted.
 		wstring namespace_path;
 		get_namespaced_section_path(section_name, &namespace_path);
-		bool found = false;
-		wchar_t path[MAX_PATH];
+		wchar_t base_dir[MAX_PATH];
+		GetModuleFileName(migoto_handle, base_dir, MAX_PATH);
+		wcsrchr(base_dir, L'\\')[1] = 0;
+
+		const auto ds_cfg = DirectStorageLoader::GetConfig();
+		const size_t slen = wcslen(setting);
+		const bool can_shadow_gdds = ds_cfg.enabled && ds_cfg.prefer_shadow_gdds &&
+			slen > 4 && !_wcsicmp(setting + slen - 4, L".dds");
+		wstring gdds_setting;
+		if (can_shadow_gdds) {
+			gdds_setting.assign(setting, slen - 4);
+			gdds_setting += L".gdds";
+		}
+
+		auto file_exists = [](const wchar_t* p) {
+			const DWORD a = GetFileAttributesW(p);
+			return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0;
+		};
+
+		wstring resolved;
 		if (!namespace_path.empty()) {
-			GetModuleFileName(migoto_handle, path, MAX_PATH);
-			wcsrchr(path, L'\\')[1] = 0;
-			wcscat(path, namespace_path.c_str());
-			wcscat(path, setting);
-			if (GetFileAttributes(path) != INVALID_FILE_ATTRIBUTES)
-				found = true;
+			if (can_shadow_gdds) {
+				wstring cand = wstring(base_dir) + namespace_path + gdds_setting;
+				if (file_exists(cand.c_str()))
+					resolved = std::move(cand);
+			}
+			if (resolved.empty()) {
+				wstring cand = wstring(base_dir) + namespace_path + setting;
+				if (file_exists(cand.c_str()))
+					resolved = std::move(cand);
+			}
 		}
-		if (!found) {
-			GetModuleFileName(migoto_handle, path, MAX_PATH);
-			wcsrchr(path, L'\\')[1] = 0;
-			wcscat(path, setting);
+		if (resolved.empty()) {
+			if (can_shadow_gdds) {
+				wstring cand = wstring(base_dir) + gdds_setting;
+				if (file_exists(cand.c_str()))
+					resolved = std::move(cand);
+			}
+			if (resolved.empty())
+				resolved = wstring(base_dir) + setting;
 		}
-		custom_resource->filename = path;
+		custom_resource->filename = std::move(resolved);
 	}
 
 	custom_resource->override_type = GetIniEnumClass(section_name, L"type", CustomResourceType::INVALID, NULL, CustomResourceTypeNames);
@@ -5032,6 +5060,7 @@ void LoadConfigFile()
 		ds_cfg.enabled = GetIniBool(L"DirectStorage", L"enabled", true, NULL);
 		ds_cfg.async_loading = GetIniBool(L"DirectStorage", L"async_loading", true, NULL);
 		ds_cfg.prefer_shadow_gdds = GetIniBool(L"DirectStorage", L"prefer_shadow_gdds", true, NULL);
+		ds_cfg.gdds_only = GetIniBool(L"DirectStorage", L"gdds_only", false, NULL);
 		ds_cfg.staging_buffer_mb = static_cast<uint32_t>((std::max)(0, GetIniInt(L"DirectStorage", L"staging_buffer_mb", 0, NULL)));
 		ds_cfg.gpu_decompression = GetIniInt(L"DirectStorage", L"gpu_decompression", -1, NULL);
 		ds_cfg.cpu_decompression_threads = static_cast<uint32_t>((std::max)(0, GetIniInt(L"DirectStorage", L"cpu_decompression_threads", 0, NULL)));

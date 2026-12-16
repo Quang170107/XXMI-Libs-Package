@@ -6959,6 +6959,8 @@ static bool IsDirectStorageEligibleExtension(const std::wstring& filename)
 	if (dot == std::wstring::npos)
 		return false;
 	const wchar_t* ext = filename.c_str() + dot;
+	if (DirectStorageLoader::GetConfig().gdds_only)
+		return !_wcsicmp(ext, L".gdds");
 	return !_wcsicmp(ext, L".dds") || !_wcsicmp(ext, L".gdds");
 }
 
@@ -7730,7 +7732,8 @@ void CustomResource::LoadFromFile(ID3D11Device *mOrigDevice1)
 	// Needs to be called at some point before CreateXXXTextureFromFile:
 	EnsureCOM();
 
-	const bool ds_enabled = DirectStorageLoader::GetConfig().enabled;
+	const auto ds_cfg = DirectStorageLoader::GetConfig();
+	const bool ds_enabled = ds_cfg.enabled;
 	auto dot = filename.rfind(L".");
 	ext = (dot != wstring::npos) ? filename.substr(dot) : L"";
 	if (!_wcsicmp(ext.c_str(), L".gdds")) {
@@ -7743,7 +7746,7 @@ void CustomResource::LoadFromFile(ID3D11Device *mOrigDevice1)
 				filename.c_str(), bind_flags, misc_flags,
 				static_cast<int>(override_color_space), &resource);
 	} else if (!_wcsicmp(ext.c_str(), L".dds")) {
-		if (ds_enabled && !ds_fallback_sync) {
+		if (ds_enabled && !ds_fallback_sync && !ds_cfg.gdds_only) {
 			LogInfoW(L"Loading custom resource %s as DDS (DirectStorage), bind_flags=0x%03x\n", filename.c_str(), bind_flags);
 			hr = DirectStorageLoader::CreateDdsTextureFromFileEx(mOrigDevice1,
 					filename.c_str(), bind_flags, misc_flags,
@@ -7752,7 +7755,7 @@ void CustomResource::LoadFromFile(ID3D11Device *mOrigDevice1)
 			hr = E_NOTIMPL;
 		}
 		if (FAILED(hr)) {
-			if (ds_enabled && !ds_fallback_sync)
+			if (ds_enabled && !ds_fallback_sync && !ds_cfg.gdds_only)
 				LogInfoW(L"DirectStorage DDS fast-path skipped/failed (0x%x), falling back to DirectXTK for %s\n", hr, filename.c_str());
 			else
 				LogInfoW(L"Loading custom resource %s as DDS (DirectXTK), bind_flags=0x%03x\n", filename.c_str(), bind_flags);
