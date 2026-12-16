@@ -133,6 +133,7 @@
     </ClCompile>
     <ClCompile Include="ByteCodeReader.cpp" />
     <ClCompile Include="CommandList.cpp" />
+    <ClCompile Include="DirectStorageLoader.cpp" />
     <ClCompile Include="..\iid.cpp" />
     <ClCompile Include="..\util.cpp" />
     <ClCompile Include="cursor.cpp" />
@@ -234,6 +235,7 @@
     <ClInclude Include="lock.h" />
     <ClInclude Include="Overlay.h" />
     <ClInclude Include="CommandList.h" />
+    <ClInclude Include="DirectStorageLoader.h" />
     <ClInclude Include="Override.h" />
     <ClInclude Include="profiling.h" />
     <ClInclude Include="SlotCache.h" />
@@ -323,6 +325,7 @@
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
       <AdditionalIncludeDirectories>
         $(SolutionDir)ThirdPartyLibs\d3d12\include\directx;
+        $(ProjectDir)DirectStorage\include;
         $(SolutionDir)ThirdPartyLibs\d3d911on12\include;
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
@@ -385,6 +388,7 @@
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <AdditionalIncludeDirectories>
         $(SolutionDir)ThirdPartyLibs\d3d12\include\directx;
+        $(ProjectDir)DirectStorage\include;
         $(SolutionDir)ThirdPartyLibs\d3d911on12\include;
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
@@ -450,6 +454,7 @@
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <AdditionalIncludeDirectories>
         $(SolutionDir)ThirdPartyLibs\d3d12\include\directx;
+        $(ProjectDir)DirectStorage\include;
         $(SolutionDir)ThirdPartyLibs\d3d911on12\include;
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;

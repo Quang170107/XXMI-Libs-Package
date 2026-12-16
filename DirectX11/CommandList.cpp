@@ -3,6 +3,7 @@
 #include "lock.h"
 
 #include "CommandList.h"
+#include "DirectStorageLoader.h"
 
 #include <DDSTextureLoader.h>
 #include <algorithm>
@@ -7213,13 +7214,25 @@ void CustomResource::LoadFromFile(ID3D11Device *mOrigDevice1)
 	// Needs to be called at some point before CreateXXXTextureFromFile:
 	EnsureCOM();
 
-	ext = filename.substr(filename.rfind(L"."));
-	if (!_wcsicmp(ext.c_str(), L".dds")) {
-		LogInfoW(L"Loading custom resource %s as DDS, bind_flags=0x%03x\n", filename.c_str(), bind_flags);
-		hr = DirectX::CreateDDSTextureFromFileEx(mOrigDevice1,
-				filename.c_str(), 0,
-				D3D11_USAGE_DEFAULT, bind_flags, 0, misc_flags,
-				GetDDSFlags(), &resource, NULL, NULL);
+	auto dot = filename.rfind(L".");
+	ext = (dot != wstring::npos) ? filename.substr(dot) : L"";
+	if (!_wcsicmp(ext.c_str(), L".gdds")) {
+		LogInfoW(L"Loading custom resource %s as GDDS (DirectStorage), bind_flags=0x%03x\n", filename.c_str(), bind_flags);
+		hr = DirectStorageLoader::CreateGddsTextureFromFileEx(mOrigDevice1,
+				filename.c_str(), bind_flags, misc_flags,
+				static_cast<int>(override_color_space), &resource);
+	} else if (!_wcsicmp(ext.c_str(), L".dds")) {
+		LogInfoW(L"Loading custom resource %s as DDS (DirectStorage), bind_flags=0x%03x\n", filename.c_str(), bind_flags);
+		hr = DirectStorageLoader::CreateDdsTextureFromFileEx(mOrigDevice1,
+				filename.c_str(), bind_flags, misc_flags,
+				static_cast<int>(override_color_space), &resource);
+		if (FAILED(hr)) {
+			LogInfoW(L"DirectStorage DDS fast-path skipped/failed (0x%x), falling back to DirectXTK for %s\n", hr, filename.c_str());
+			hr = DirectX::CreateDDSTextureFromFileEx(mOrigDevice1,
+					filename.c_str(), 0,
+					D3D11_USAGE_DEFAULT, bind_flags, 0, misc_flags,
+					GetDDSFlags(), &resource, NULL, NULL);
+		}
 	} else {
 		LogInfoW(L"Loading custom resource %s as WIC, bind_flags=0x%03x\n", filename.c_str(), bind_flags);
 		hr = DirectX::CreateWICTextureFromFileEx(mOrigDevice1,
