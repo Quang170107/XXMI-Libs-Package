@@ -9,11 +9,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifndef DIRECTSTORAGE_STANDALONE_TEST
@@ -29,7 +33,11 @@ namespace
 {
 
 constexpr uint32_t kMaxDStorageChunkBytes = 8u * 1024u * 1024u;
+constexpr uint32_t kStagingBufferBytes = 32u * 1024u * 1024u; // Tuned for 16 GB UMA + 8 MB DS chunks
 constexpr DWORD kDStorageTimeoutMs = 30000u;
+constexpr size_t kMaxAsyncBatchSize = 16u;
+constexpr uint32_t kPriorityPreloadVramPct = 80u;
+constexpr uint32_t kScenePreloadVramPct = 65u;
 
 void LogMsg(const char *msg, HRESULT hr = S_OK)
 {
@@ -53,9 +61,11 @@ void LogMsg(const char *msg, HRESULT hr = S_OK)
 }
 
 typedef HRESULT(WINAPI *DStorageGetFactoryFn)(REFIID riid, void **ppv);
+typedef HRESULT(WINAPI *DStorageSetConfiguration1Fn)(DSTORAGE_CONFIGURATION1 const *configuration);
 typedef HRESULT(WINAPI *D3D12CreateDeviceFn)(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void **ppDevice);
 
 DStorageGetFactoryFn g_pfn_get_factory = nullptr;
+DStorageSetConfiguration1Fn g_pfn_set_config1 = nullptr;
 D3D12CreateDeviceFn g_pfn_d3d12_create = nullptr;
 HMODULE g_h_dstorage_core = nullptr;
 HMODULE g_h_dstorage = nullptr;
@@ -66,6 +76,7 @@ std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_init_failed{false};
 
 ID3D11Device *g_game_device = nullptr;
+ComPtr<IDXGIAdapter3> g_adapter3;
 ComPtr<ID3D12Device> g_d12dev;
 ComPtr<IDStorageFactory> g_ds_factory;
 ComPtr<IDStorageQueue> g_ds_queue;
@@ -73,6 +84,23 @@ ComPtr<ID3D12Fence> g_shared_fence;
 ComPtr<ID3D11Fence> g_shared_fence11;
 ComPtr<ID3D12CommandQueue> g_signal_queue;
 UINT64 g_fence_value = 0;
+
+struct AsyncWorkItem
+{
+	bool is_warmup = false;
+	ID3D11Device *device = nullptr;
+	std::wstring filename;
+	UINT bind_flags = 0;
+	UINT misc_flags = 0;
+	int color_space_override = 0;
+	AsyncPreloadTier tier = AsyncPreloadTier::ON_DEMAND;
+	std::shared_ptr<AsyncTextureJob> job;
+};
+
+std::mutex g_queue_mutex;
+std::condition_variable g_queue_cv;
+std::deque<AsyncWorkItem> g_async_queue;
+bool g_worker_started = false;
 
 std::wstring GetModuleDirectory()
 {
@@ -118,6 +146,9 @@ bool LoadRuntimeLibraries()
 			return false;
 		}
 	}
+
+	g_pfn_set_config1 = reinterpret_cast<DStorageSetConfiguration1Fn>(
+		reinterpret_cast<void *>(GetProcAddress(g_h_dstorage, "DStorageSetConfiguration1")));
 
 	g_pfn_get_factory = reinterpret_cast<DStorageGetFactoryFn>(
 		reinterpret_cast<void *>(GetProcAddress(g_h_dstorage, "DStorageGetFactory")));
@@ -172,11 +203,30 @@ bool EnsureInitializedLocked(ID3D11Device *device)
 		return false;
 	}
 
+	ComPtr<IDXGIAdapter3> adapter3;
+	adapter.As(&adapter3);
+
 	hr = g_pfn_d3d12_create(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g_d12dev));
 	if (FAILED(hr)) {
 		LogMsg("D3D12CreateDevice failed", hr);
 		g_init_failed.store(true, std::memory_order_release);
 		return false;
+	}
+
+	// Tuned for Intel Core i5-12500H + BIWIN NVMe SSD + Windows 11 Build 26100 (BypassIO):
+	if (g_pfn_set_config1 != nullptr) {
+		DSTORAGE_CONFIGURATION1 cfg = {};
+		cfg.NumSubmitThreads = 2;
+		cfg.NumBuiltInCpuDecompressionThreads = 4;
+		cfg.ForceMappingLayer = FALSE;
+		cfg.DisableBypassIO = FALSE;
+		cfg.DisableTelemetry = TRUE;
+		cfg.DisableGpuDecompressionMetacommand = FALSE;
+		cfg.DisableGpuDecompression = FALSE;
+		cfg.ForceFileBuffering = FALSE;
+		HRESULT cfg_hr = g_pfn_set_config1(&cfg);
+		if (FAILED(cfg_hr))
+			LogMsg("DStorageSetConfiguration1 skipped/failed (continuing with defaults)", cfg_hr);
 	}
 
 	hr = g_pfn_get_factory(IID_PPV_ARGS(&g_ds_factory));
@@ -186,6 +236,8 @@ bool EnsureInitializedLocked(ID3D11Device *device)
 		g_init_failed.store(true, std::memory_order_release);
 		return false;
 	}
+
+	g_ds_factory->SetStagingBufferSize(kStagingBufferBytes);
 
 	DSTORAGE_QUEUE_DESC qd = {};
 	qd.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
@@ -254,10 +306,38 @@ bool EnsureInitializedLocked(ID3D11Device *device)
 		return false;
 	}
 
+	g_adapter3 = adapter3;
 	g_game_device = device;
 	g_initialized.store(true, std::memory_order_release);
-	LogMsg("Initialized D3D11/D3D12 DirectStorage GPU loader");
+	LogMsg("Initialized D3D11/D3D12 DirectStorage GPU loader (BypassIO, 32MB staging)");
 	return true;
+}
+
+bool QueryLocalVramLocked(UINT64 *out_usage, UINT64 *out_budget)
+{
+	if (!g_adapter3)
+		return false;
+	DXGI_QUERY_VIDEO_MEMORY_INFO vmi = {};
+	if (FAILED(g_adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi)))
+		return false;
+	if (out_usage)
+		*out_usage = vmi.CurrentUsage;
+	if (out_budget)
+		*out_budget = vmi.Budget;
+	return true;
+}
+
+bool IsVramHighForPreloadLocked(AsyncPreloadTier tier)
+{
+	if (tier == AsyncPreloadTier::ON_DEMAND)
+		return false;
+	UINT64 usage = 0, budget = 0;
+	if (!QueryLocalVramLocked(&usage, &budget) || budget == 0)
+		return false;
+	const uint32_t pct = (tier == AsyncPreloadTier::PRIORITY_PRELOAD)
+	                         ? kPriorityPreloadVramPct
+	                         : kScenePreloadVramPct;
+	return usage >= (budget * pct) / 100ull;
 }
 
 bool IsBlockCompressed(DXGI_FORMAT fmt)
@@ -278,7 +358,6 @@ bool IsBlockCompressed(DXGI_FORMAT fmt)
 
 uint32_t FormatElementBytes(DXGI_FORMAT fmt)
 {
-	// Returns bytes per 4x4 block for BC formats, or bytes per pixel for uncompressed formats.
 	switch (fmt) {
 	case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB:
 	case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC4_UNORM: case DXGI_FORMAT_BC4_SNORM:
@@ -316,7 +395,7 @@ uint32_t FormatElementBytes(DXGI_FORMAT fmt)
 
 DXGI_FORMAT ApplyColorSpaceOverride(DXGI_FORMAT fmt, int override_cs)
 {
-	if (override_cs == 1) { // FORCE_SRGB
+	if (override_cs == 1) {
 		switch (fmt) {
 		case DXGI_FORMAT_R8G8B8A8_UNORM: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
 		case DXGI_FORMAT_B8G8R8A8_UNORM: return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
@@ -328,7 +407,7 @@ DXGI_FORMAT ApplyColorSpaceOverride(DXGI_FORMAT fmt, int override_cs)
 		default:                         return fmt;
 		}
 	}
-	if (override_cs == 2) { // IGNORE_SRGB (Linear)
+	if (override_cs == 2) {
 		switch (fmt) {
 		case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
 		case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -407,11 +486,12 @@ void KeepAliveOnTimeout(const ComPtr<ID3D11Texture2D> &d11, const ComPtr<ID3D12R
 	zombie_res.push_back(d12);
 }
 
-HRESULT SubmitAndSynchronizeLocked(
-	ID3D11Device *device,
-	const ComPtr<ID3D11Texture2D> &d11,
-	const ComPtr<ID3D12Resource> &d12)
+HRESULT SubmitBatchLocked(
+	const std::vector<ComPtr<ID3D11Texture2D>> &d11s,
+	const std::vector<ComPtr<ID3D12Resource>> &d12s,
+	UINT64 &out_fence_val)
 {
+	out_fence_val = 0;
 	ComPtr<IDStorageQueue1> q1;
 	HRESULT hr = g_ds_queue.As(&q1);
 	if (FAILED(hr))
@@ -427,8 +507,9 @@ HRESULT SubmitAndSynchronizeLocked(
 	CloseHandle(ev);
 
 	if (wr != WAIT_OBJECT_0) {
-		KeepAliveOnTimeout(d11, d12);
-		LogMsg("DirectStorage queue wait timed out (resource kept alive)", HRESULT_FROM_WIN32(WAIT_TIMEOUT));
+		for (size_t i = 0; i < d11s.size(); ++i)
+			KeepAliveOnTimeout(d11s[i], d12s[i]);
+		LogMsg("DirectStorage queue wait timed out (resources kept alive)", HRESULT_FROM_WIN32(WAIT_TIMEOUT));
 		return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
 	}
 
@@ -450,15 +531,9 @@ HRESULT SubmitAndSynchronizeLocked(
 				WaitForSingleObject(fence_ev, 500);
 			CloseHandle(fence_ev);
 		}
-		if (g_shared_fence->GetCompletedValue() < fence_val) {
-			ComPtr<ID3D11DeviceContext> imm_ctx;
-			ComPtr<ID3D11DeviceContext4> ctx4;
-			device->GetImmediateContext(&imm_ctx);
-			if (imm_ctx && SUCCEEDED(imm_ctx.As(&ctx4)) && g_shared_fence11)
-				ctx4->Wait(g_shared_fence11.Get(), fence_val);
-		}
 	}
 
+	out_fence_val = fence_val;
 	return S_OK;
 }
 
@@ -624,7 +699,6 @@ bool ParseStandard2dDds(const std::vector<uint8_t> &buf, DdsParsedInfo &out)
 	if (hdr.size != sizeof(DdsHeader) || hdr.ddspf.size != sizeof(DdsPixelFormat))
 		return false;
 
-	// Reject cubemaps and 3D volume textures; let DirectXTK handle those.
 	constexpr uint32_t kDdsCaps2Cubemap = 0x00000200u;
 	constexpr uint32_t kDdsCaps2Volume = 0x00200000u;
 	constexpr uint32_t kDdsFlagsVolume = 0x00800000u;
@@ -669,8 +743,8 @@ bool ParseStandard2dDds(const std::vector<uint8_t> &buf, DdsParsedInfo &out)
 			case MakeFourCC('A', 'T', 'I', '2'):
 			case MakeFourCC('B', 'C', '5', 'U'): out.format = DXGI_FORMAT_BC5_UNORM; break;
 			case MakeFourCC('B', 'C', '5', 'S'): out.format = DXGI_FORMAT_BC5_SNORM; break;
-			case 113: out.format = DXGI_FORMAT_R16G16B16A16_FLOAT; break; // D3DFMT_A16B16G16R16F
-			case 116: out.format = DXGI_FORMAT_R32G32B32A32_FLOAT; break; // D3DFMT_A32B32G32R32F
+			case 113: out.format = DXGI_FORMAT_R16G16B16A16_FLOAT; break;
+			case 116: out.format = DXGI_FORMAT_R32G32B32A32_FLOAT; break;
 			default: return false;
 			}
 		}
@@ -697,6 +771,373 @@ bool ParseStandard2dDds(const std::vector<uint8_t> &buf, DdsParsedInfo &out)
 	return FormatElementBytes(out.format) != 0;
 }
 
+bool HasExtensionNoCase(const std::wstring &path, const wchar_t *ext)
+{
+	const size_t elen = std::wcslen(ext);
+	if (path.size() < elen)
+		return false;
+	return _wcsicmp(path.c_str() + (path.size() - elen), ext) == 0;
+}
+
+struct PreparedTexture
+{
+	AsyncWorkItem item;
+	ComPtr<ID3D11Texture2D> d11;
+	ComPtr<ID3D12Resource> d12;
+	ComPtr<IDStorageFile> ds_file;
+	UINT64 resident_bytes = 0;
+	bool is_gdds = false;
+	GddsHeaderInfo gdds_info;
+	DXGI_FORMAT final_format = DXGI_FORMAT_UNKNOWN;
+	UINT dds_width = 0;
+	UINT dds_height = 0;
+	uint64_t dds_offset = 0;
+	uint32_t dds_row_bytes = 0;
+	uint32_t dds_num_rows = 0;
+	uint32_t dds_block_h = 1;
+};
+
+HRESULT PrepareGddsLocked(
+	const AsyncWorkItem &item,
+	PreparedTexture &out)
+{
+	std::vector<uint8_t> header_buf;
+	uint64_t file_size = 0;
+	if (!ReadFilePrefix(item.filename.c_str(), 4096, header_buf, file_size))
+		return HRESULT_FROM_WIN32(GetLastError());
+
+	GddsHeaderInfo info;
+	if (!ParseGddsHeader(header_buf, file_size, info))
+		return E_FAIL;
+	if (info.mips != 1 || info.array_size != 1)
+		return E_NOTIMPL;
+
+	const DXGI_FORMAT final_format = ApplyColorSpaceOverride(info.format, item.color_space_override);
+
+	ComPtr<ID3D11Texture2D> d11;
+	ComPtr<ID3D12Resource> d12;
+	HRESULT hr = S_OK;
+	if (!CreateSharedTexturePair(item.device, info.width, info.height, 1, 1, final_format, item.bind_flags, d11, d12, &hr))
+		return (hr == E_INVALIDARG || hr == DXGI_ERROR_UNSUPPORTED) ? E_NOTIMPL : hr;
+
+	ComPtr<IDStorageFile> ds_file;
+	hr = g_ds_factory->OpenFile(item.filename.c_str(), IID_PPV_ARGS(&ds_file));
+	if (FAILED(hr))
+		return hr;
+
+	D3D12_RESOURCE_DESC texdesc = d12->GetDesc();
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};
+	UINT64 total_bytes = 0;
+	g_d12dev->GetCopyableFootprints(&texdesc, 0, 1, 0, &fp, nullptr, nullptr, &total_bytes);
+
+	if (info.total_uncompressed != total_bytes)
+		return E_FAIL;
+	if (fp.Footprint.RowPitch == 0 || (info.total_uncompressed % fp.Footprint.RowPitch) != 0)
+		return E_FAIL;
+
+	out.d11 = std::move(d11);
+	out.d12 = std::move(d12);
+	out.ds_file = std::move(ds_file);
+	out.resident_bytes = info.total_uncompressed;
+	out.is_gdds = true;
+	out.gdds_info = std::move(info);
+	out.final_format = final_format;
+	return S_OK;
+}
+
+HRESULT PrepareDdsLocked(
+	const AsyncWorkItem &item,
+	PreparedTexture &out)
+{
+	std::vector<uint8_t> header_buf;
+	uint64_t file_size = 0;
+	if (!ReadFilePrefix(item.filename.c_str(), 512, header_buf, file_size))
+		return HRESULT_FROM_WIN32(GetLastError());
+
+	DdsParsedInfo info;
+	if (!ParseStandard2dDds(header_buf, info))
+		return E_NOTIMPL;
+	if (info.mips != 1)
+		return E_NOTIMPL;
+
+	const DXGI_FORMAT final_format = ApplyColorSpaceOverride(info.format, item.color_space_override);
+	const bool is_bc = IsBlockCompressed(final_format);
+	const uint32_t elem_bytes = FormatElementBytes(final_format);
+	const uint32_t block_h = is_bc ? 4u : 1u;
+	const uint32_t row_blocks = is_bc ? ((info.width + 3u) / 4u) : info.width;
+	const uint32_t num_rows = is_bc ? ((info.height + 3u) / 4u) : info.height;
+	const uint32_t row_bytes = row_blocks * elem_bytes;
+	const uint64_t bytes = static_cast<uint64_t>(row_bytes) * num_rows;
+
+	if (info.data_offset + bytes > file_size)
+		return E_FAIL;
+
+	ComPtr<ID3D11Texture2D> d11;
+	ComPtr<ID3D12Resource> d12;
+	HRESULT hr = S_OK;
+	if (!CreateSharedTexturePair(item.device, info.width, info.height, 1, 1, final_format, item.bind_flags, d11, d12, &hr))
+		return (hr == E_INVALIDARG || hr == DXGI_ERROR_UNSUPPORTED) ? E_NOTIMPL : hr;
+
+	ComPtr<IDStorageFile> ds_file;
+	hr = g_ds_factory->OpenFile(item.filename.c_str(), IID_PPV_ARGS(&ds_file));
+	if (FAILED(hr))
+		return hr;
+
+	out.d11 = std::move(d11);
+	out.d12 = std::move(d12);
+	out.ds_file = std::move(ds_file);
+	out.resident_bytes = bytes;
+	out.is_gdds = false;
+	out.final_format = final_format;
+	out.dds_width = info.width;
+	out.dds_height = info.height;
+	out.dds_offset = info.data_offset;
+	out.dds_row_bytes = row_bytes;
+	out.dds_num_rows = num_rows;
+	out.dds_block_h = block_h;
+	return S_OK;
+}
+
+void EnqueuePreparedRequestsLocked(const PreparedTexture &pt)
+{
+	if (pt.is_gdds) {
+		D3D12_RESOURCE_DESC texdesc = pt.d12->GetDesc();
+		D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};
+		UINT64 total_bytes = 0;
+		g_d12dev->GetCopyableFootprints(&texdesc, 0, 1, 0, &fp, nullptr, nullptr, &total_bytes);
+
+		const UINT64 row_pitch = fp.Footprint.RowPitch;
+		const UINT block_h = IsBlockCompressed(pt.final_format) ? 4u : 1u;
+		uint64_t acc = 0;
+		for (const GddsStream &s : pt.gdds_info.streams) {
+			const UINT top_px = static_cast<UINT>((acc / row_pitch) * block_h);
+			const UINT bot_px = static_cast<UINT>(((acc + s.uncompressed) / row_pitch) * block_h);
+
+			DSTORAGE_REQUEST req = {};
+			req.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+			req.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION;
+			req.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_GDEFLATE;
+			req.Source.File.Source = pt.ds_file.Get();
+			req.Source.File.Offset = s.offset;
+			req.Source.File.Size = s.compressed;
+			req.Destination.Texture.Resource = pt.d12.Get();
+			req.Destination.Texture.SubresourceIndex = 0;
+			req.Destination.Texture.Region = {0, top_px, 0, pt.gdds_info.width, bot_px, 1};
+			req.UncompressedSize = s.uncompressed;
+
+			g_ds_queue->EnqueueRequest(&req);
+			acc += s.uncompressed;
+		}
+		return;
+	}
+
+	uint32_t rows_per_chunk = kMaxDStorageChunkBytes / (pt.dds_row_bytes ? pt.dds_row_bytes : 1u);
+	if (rows_per_chunk == 0)
+		rows_per_chunk = 1;
+
+	uint32_t row_idx = 0;
+	while (row_idx < pt.dds_num_rows) {
+		const uint32_t chunk_rows = (std::min)(rows_per_chunk, pt.dds_num_rows - row_idx);
+		const uint64_t chunk_offset = pt.dds_offset + static_cast<uint64_t>(row_idx) * pt.dds_row_bytes;
+		const uint32_t chunk_bytes = chunk_rows * pt.dds_row_bytes;
+		const UINT top_px = row_idx * pt.dds_block_h;
+		const UINT bot_px = (std::min)(pt.dds_height, (row_idx + chunk_rows) * pt.dds_block_h);
+
+		DSTORAGE_REQUEST req = {};
+		req.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+		req.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION;
+		req.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_NONE;
+		req.Source.File.Source = pt.ds_file.Get();
+		req.Source.File.Offset = chunk_offset;
+		req.Source.File.Size = chunk_bytes;
+		req.Destination.Texture.Resource = pt.d12.Get();
+		req.Destination.Texture.SubresourceIndex = 0;
+		req.Destination.Texture.Region = {0, top_px, 0, pt.dds_width, bot_px, 1};
+		req.UncompressedSize = chunk_bytes;
+
+		g_ds_queue->EnqueueRequest(&req);
+		row_idx += chunk_rows;
+	}
+}
+
+void FinishJobFromError(const std::shared_ptr<AsyncTextureJob> &job, HRESULT hr)
+{
+	job->hr = hr;
+	if (hr == E_NOTIMPL)
+		job->state.store(AsyncJobState::FALLBACK_SYNC, std::memory_order_release);
+	else
+		job->state.store(AsyncJobState::FAILED, std::memory_order_release);
+}
+
+void ProcessBatch(std::vector<AsyncWorkItem> &batch)
+{
+	if (batch.empty())
+		return;
+
+	const auto t0 = std::chrono::steady_clock::now();
+	std::lock_guard<std::mutex> lock(g_mutex);
+
+	std::vector<PreparedTexture> prepared;
+	prepared.reserve(batch.size());
+
+	for (AsyncWorkItem &item : batch) {
+		if (item.is_warmup) {
+			EnsureInitializedLocked(item.device);
+			continue;
+		}
+		if (!item.job || item.job->cancelled.load(std::memory_order_acquire))
+			continue;
+
+		item.job->state.store(AsyncJobState::LOADING, std::memory_order_release);
+
+		if (item.misc_flags != 0) {
+			FinishJobFromError(item.job, E_NOTIMPL);
+			continue;
+		}
+
+		if (!EnsureInitializedLocked(item.device)) {
+			FinishJobFromError(item.job, E_NOTIMPL);
+			continue;
+		}
+
+		if (IsVramHighForPreloadLocked(item.tier)) {
+			FinishJobFromError(item.job, E_NOTIMPL);
+			continue;
+		}
+
+		PreparedTexture pt;
+		pt.item = item;
+		HRESULT hr = E_NOTIMPL;
+		if (HasExtensionNoCase(item.filename, L".gdds"))
+			hr = PrepareGddsLocked(item, pt);
+		else if (HasExtensionNoCase(item.filename, L".dds"))
+			hr = PrepareDdsLocked(item, pt);
+
+		if (FAILED(hr)) {
+			FinishJobFromError(item.job, hr);
+			continue;
+		}
+
+		prepared.push_back(std::move(pt));
+	}
+
+	if (prepared.empty())
+		return;
+
+	std::vector<ComPtr<ID3D11Texture2D>> d11s;
+	std::vector<ComPtr<ID3D12Resource>> d12s;
+	d11s.reserve(prepared.size());
+	d12s.reserve(prepared.size());
+
+	for (const PreparedTexture &pt : prepared) {
+		EnqueuePreparedRequestsLocked(pt);
+		d11s.push_back(pt.d11);
+		d12s.push_back(pt.d12);
+	}
+
+	UINT64 fence_val = 0;
+	HRESULT batch_hr = SubmitBatchLocked(d11s, d12s, fence_val);
+	if (SUCCEEDED(batch_hr)) {
+		for (PreparedTexture &pt : prepared) {
+			if (pt.item.job->cancelled.load(std::memory_order_acquire))
+				continue;
+			pt.item.job->resource = pt.d11;
+			pt.item.job->fence_value = fence_val;
+			pt.item.job->byte_size = pt.resident_bytes;
+			pt.item.job->hr = S_OK;
+			pt.item.job->state.store(AsyncJobState::READY, std::memory_order_release);
+		}
+		const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+		char msg[160];
+		std::snprintf(msg, sizeof(msg), "Async batch loaded %zu texture(s) in %.2f ms", prepared.size(), ms);
+		LogMsg(msg);
+		return;
+	}
+
+	if (prepared.size() == 1) {
+		FinishJobFromError(prepared[0].item.job, batch_hr);
+		return;
+	}
+
+	size_t ok_count = 0;
+	for (PreparedTexture &pt : prepared) {
+		if (pt.item.job->cancelled.load(std::memory_order_acquire))
+			continue;
+
+		EnqueuePreparedRequestsLocked(pt);
+		std::vector<ComPtr<ID3D11Texture2D>> one_d11{pt.d11};
+		std::vector<ComPtr<ID3D12Resource>> one_d12{pt.d12};
+		UINT64 one_fence = 0;
+		HRESULT one_hr = SubmitBatchLocked(one_d11, one_d12, one_fence);
+		if (SUCCEEDED(one_hr)) {
+			pt.item.job->resource = pt.d11;
+			pt.item.job->fence_value = one_fence;
+			pt.item.job->byte_size = pt.resident_bytes;
+			pt.item.job->hr = S_OK;
+			pt.item.job->state.store(AsyncJobState::READY, std::memory_order_release);
+			++ok_count;
+		} else {
+			FinishJobFromError(pt.item.job, one_hr);
+		}
+	}
+	if (ok_count > 0) {
+		char msg[160];
+		std::snprintf(msg, sizeof(msg), "Async fallback isolated %zu/%zu texture(s)", ok_count, prepared.size());
+		LogMsg(msg);
+	}
+}
+
+void AsyncWorkerLoop()
+{
+	// Keep background NVMe/D3D12 prep below render thread priority on hybrid P/E-core CPUs (i5-12500H).
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
+	for (;;) {
+		std::vector<AsyncWorkItem> batch;
+		{
+			std::unique_lock<std::mutex> lock(g_queue_mutex);
+			g_queue_cv.wait(lock, []() { return !g_async_queue.empty(); });
+
+			bool only_preload_so_far = true;
+			auto pop_available = [&]() {
+				while (!g_async_queue.empty() && batch.size() < kMaxAsyncBatchSize) {
+					AsyncWorkItem item = std::move(g_async_queue.front());
+					g_async_queue.pop_front();
+					if (item.is_warmup) {
+						batch.push_back(std::move(item));
+						continue;
+					}
+					if (item.job && !item.job->cancelled.load(std::memory_order_acquire)) {
+						if (item.tier == AsyncPreloadTier::ON_DEMAND)
+							only_preload_so_far = false;
+						batch.push_back(std::move(item));
+					}
+				}
+			};
+
+			pop_available();
+			// Brief 2ms coalescing window for speculative preloads so textures from the same frame/tick pack into one NVMe batch.
+			if (!batch.empty() && only_preload_so_far && batch.size() < kMaxAsyncBatchSize) {
+				g_queue_cv.wait_for(lock, std::chrono::milliseconds(2), [&]() {
+					return g_async_queue.size() + batch.size() >= kMaxAsyncBatchSize;
+				});
+				pop_available();
+			}
+		}
+
+		if (!batch.empty())
+			ProcessBatch(batch);
+	}
+}
+
+void EnsureWorkerStartedLocked()
+{
+	if (!g_worker_started) {
+		g_worker_started = true;
+		std::thread(AsyncWorkerLoop).detach();
+	}
+}
+
 } // namespace
 
 HRESULT CreateGddsTextureFromFileEx(
@@ -714,86 +1155,32 @@ HRESULT CreateGddsTextureFromFileEx(
 	if (misc_flags != 0)
 		return E_NOTIMPL;
 
-	std::vector<uint8_t> header_buf;
-	uint64_t file_size = 0;
-	if (!ReadFilePrefix(filename, 4096, header_buf, file_size))
-		return HRESULT_FROM_WIN32(GetLastError());
-
-	GddsHeaderInfo info;
-	if (!ParseGddsHeader(header_buf, file_size, info))
-		return E_FAIL;
-
-	if (info.mips != 1 || info.array_size != 1)
-		return E_NOTIMPL;
-
-	const DXGI_FORMAT final_format = ApplyColorSpaceOverride(info.format, color_space_override);
+	AsyncWorkItem item;
+	item.device = device;
+	item.filename = filename;
+	item.bind_flags = bind_flags;
+	item.misc_flags = misc_flags;
+	item.color_space_override = color_space_override;
 
 	std::lock_guard<std::mutex> lock(g_mutex);
 	if (!EnsureInitializedLocked(device))
 		return E_FAIL;
 
-	ComPtr<ID3D11Texture2D> d11;
-	ComPtr<ID3D12Resource> d12;
-	HRESULT hr = S_OK;
-	if (!CreateSharedTexturePair(device, info.width, info.height, 1, 1, final_format, bind_flags, d11, d12, &hr)) {
-		LogMsg("CreateSharedTexturePair failed for GDDS", hr);
-		return hr;
-	}
-
-	ComPtr<IDStorageFile> ds_file;
-	hr = g_ds_factory->OpenFile(filename, IID_PPV_ARGS(&ds_file));
-	if (FAILED(hr)) {
-		LogMsg("IDStorageFactory::OpenFile failed for GDDS", hr);
-		return hr;
-	}
-
-	D3D12_RESOURCE_DESC texdesc = d12->GetDesc();
-	D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};
-	UINT64 total_bytes = 0;
-	g_d12dev->GetCopyableFootprints(&texdesc, 0, 1, 0, &fp, nullptr, nullptr, &total_bytes);
-
-	if (info.total_uncompressed != total_bytes) {
-		char msg[256];
-		std::snprintf(msg, sizeof(msg), "GDDS stream sum (%llu) != footprint (%llu)",
-		              static_cast<unsigned long long>(info.total_uncompressed),
-		              static_cast<unsigned long long>(total_bytes));
-		LogMsg(msg, E_FAIL);
-		return E_FAIL;
-	}
-
-	const UINT64 row_pitch = fp.Footprint.RowPitch;
-	const UINT block_h = IsBlockCompressed(final_format) ? 4u : 1u;
-	if (row_pitch == 0 || (info.total_uncompressed % row_pitch) != 0) {
-		LogMsg("GDDS row pitch mismatch", E_FAIL);
-		return E_FAIL;
-	}
-
-	uint64_t acc = 0;
-	for (const GddsStream &s : info.streams) {
-		const UINT top_px = static_cast<UINT>((acc / row_pitch) * block_h);
-		const UINT bot_px = static_cast<UINT>(((acc + s.uncompressed) / row_pitch) * block_h);
-
-		DSTORAGE_REQUEST req = {};
-		req.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
-		req.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION;
-		req.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_GDEFLATE;
-		req.Source.File.Source = ds_file.Get();
-		req.Source.File.Offset = s.offset;
-		req.Source.File.Size = s.compressed;
-		req.Destination.Texture.Resource = d12.Get();
-		req.Destination.Texture.SubresourceIndex = 0;
-		req.Destination.Texture.Region = {0, top_px, 0, info.width, bot_px, 1};
-		req.UncompressedSize = s.uncompressed;
-
-		g_ds_queue->EnqueueRequest(&req);
-		acc += s.uncompressed;
-	}
-
-	hr = SubmitAndSynchronizeLocked(device, d11, d12);
+	PreparedTexture pt;
+	HRESULT hr = PrepareGddsLocked(item, pt);
 	if (FAILED(hr))
 		return hr;
 
-	*out_resource = d11.Detach();
+	EnqueuePreparedRequestsLocked(pt);
+	std::vector<ComPtr<ID3D11Texture2D>> d11s{pt.d11};
+	std::vector<ComPtr<ID3D12Resource>> d12s{pt.d12};
+	UINT64 fence_val = 0;
+	hr = SubmitBatchLocked(d11s, d12s, fence_val);
+	if (FAILED(hr))
+		return hr;
+
+	WaitFenceOnImmediateContext(device, fence_val);
+	*out_resource = pt.d11.Detach();
 	return S_OK;
 }
 
@@ -812,113 +1199,114 @@ HRESULT CreateDdsTextureFromFileEx(
 	if (misc_flags != 0)
 		return E_NOTIMPL;
 
-	std::vector<uint8_t> header_buf;
-	uint64_t file_size = 0;
-	if (!ReadFilePrefix(filename, 512, header_buf, file_size))
-		return HRESULT_FROM_WIN32(GetLastError());
-
-	DdsParsedInfo info;
-	if (!ParseStandard2dDds(header_buf, info))
-		return E_NOTIMPL;
-
-	// D3D11_RESOURCE_MISC_SHARED_NTHANDLE only supports single-mip textures;
-	// return E_NOTIMPL cleanly so the caller falls back to DirectXTK.
-	if (info.mips != 1)
-		return E_NOTIMPL;
-
-	const DXGI_FORMAT final_format = ApplyColorSpaceOverride(info.format, color_space_override);
-	const bool is_bc = IsBlockCompressed(final_format);
-	const uint32_t elem_bytes = FormatElementBytes(final_format);
-	const uint32_t block_h = is_bc ? 4u : 1u;
-
-	// Precompute per-mip file offsets and verify file size before touching GPU resources.
-	struct MipSlice
-	{
-		UINT subresource = 0;
-		UINT width = 0;
-		UINT height = 0;
-		uint32_t row_bytes = 0;
-		uint32_t num_rows = 0;
-		uint64_t file_offset = 0;
-		uint64_t byte_size = 0;
-	};
-	std::vector<MipSlice> mips;
-	mips.reserve(info.mips);
-
-	uint64_t cur_offset = info.data_offset;
-	for (UINT m = 0; m < info.mips; ++m) {
-		const UINT w = (std::max)(1u, info.width >> m);
-		const UINT h = (std::max)(1u, info.height >> m);
-		const uint32_t row_blocks = is_bc ? ((w + 3u) / 4u) : w;
-		const uint32_t num_rows = is_bc ? ((h + 3u) / 4u) : h;
-		const uint32_t row_bytes = row_blocks * elem_bytes;
-		const uint64_t bytes = static_cast<uint64_t>(row_bytes) * num_rows;
-
-		if (cur_offset + bytes > file_size)
-			return E_FAIL;
-
-		mips.push_back({m, w, h, row_bytes, num_rows, cur_offset, bytes});
-		cur_offset += bytes;
-	}
+	AsyncWorkItem item;
+	item.device = device;
+	item.filename = filename;
+	item.bind_flags = bind_flags;
+	item.misc_flags = misc_flags;
+	item.color_space_override = color_space_override;
 
 	std::lock_guard<std::mutex> lock(g_mutex);
 	if (!EnsureInitializedLocked(device))
 		return E_FAIL;
 
-	ComPtr<ID3D11Texture2D> d11;
-	ComPtr<ID3D12Resource> d12;
-	HRESULT hr = S_OK;
-	if (!CreateSharedTexturePair(device, info.width, info.height, info.mips, 1, final_format, bind_flags, d11, d12, &hr)) {
-		LogMsg("CreateSharedTexturePair failed for DDS", hr);
-		return hr;
-	}
-
-	ComPtr<IDStorageFile> ds_file;
-	hr = g_ds_factory->OpenFile(filename, IID_PPV_ARGS(&ds_file));
-	if (FAILED(hr)) {
-		LogMsg("IDStorageFactory::OpenFile failed for DDS", hr);
-		return hr;
-	}
-
-	for (const MipSlice &ms : mips) {
-		uint32_t rows_per_chunk = kMaxDStorageChunkBytes / (ms.row_bytes ? ms.row_bytes : 1u);
-		if (rows_per_chunk == 0)
-			rows_per_chunk = 1;
-
-		uint32_t row_idx = 0;
-		while (row_idx < ms.num_rows) {
-			const uint32_t chunk_rows = (std::min)(rows_per_chunk, ms.num_rows - row_idx);
-			const uint64_t chunk_offset = ms.file_offset + static_cast<uint64_t>(row_idx) * ms.row_bytes;
-			const uint32_t chunk_bytes = chunk_rows * ms.row_bytes;
-
-			// For block-compressed textures at sub-block mips (1x1, 2x2), region bottom equals mip height.
-			const UINT top_px = row_idx * block_h;
-			const UINT bot_px = (std::min)(ms.height, (row_idx + chunk_rows) * block_h);
-			const UINT right_px = ms.width;
-
-			DSTORAGE_REQUEST req = {};
-			req.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
-			req.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION;
-			req.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_NONE;
-			req.Source.File.Source = ds_file.Get();
-			req.Source.File.Offset = chunk_offset;
-			req.Source.File.Size = chunk_bytes;
-			req.Destination.Texture.Resource = d12.Get();
-			req.Destination.Texture.SubresourceIndex = ms.subresource;
-			req.Destination.Texture.Region = {0, top_px, 0, right_px, bot_px, 1};
-			req.UncompressedSize = chunk_bytes;
-
-			g_ds_queue->EnqueueRequest(&req);
-			row_idx += chunk_rows;
-		}
-	}
-
-	hr = SubmitAndSynchronizeLocked(device, d11, d12);
+	PreparedTexture pt;
+	HRESULT hr = PrepareDdsLocked(item, pt);
 	if (FAILED(hr))
 		return hr;
 
-	*out_resource = d11.Detach();
+	EnqueuePreparedRequestsLocked(pt);
+	std::vector<ComPtr<ID3D11Texture2D>> d11s{pt.d11};
+	std::vector<ComPtr<ID3D12Resource>> d12s{pt.d12};
+	UINT64 fence_val = 0;
+	hr = SubmitBatchLocked(d11s, d12s, fence_val);
+	if (FAILED(hr))
+		return hr;
+
+	WaitFenceOnImmediateContext(device, fence_val);
+	*out_resource = pt.d11.Detach();
 	return S_OK;
+}
+
+void WarmupAsync(ID3D11Device *device)
+{
+	if (!device || g_initialized.load(std::memory_order_acquire) || g_init_failed.load(std::memory_order_acquire))
+		return;
+
+	AsyncWorkItem item;
+	item.is_warmup = true;
+	item.device = device;
+
+	{
+		std::lock_guard<std::mutex> lock(g_queue_mutex);
+		EnsureWorkerStartedLocked();
+		g_async_queue.push_front(std::move(item));
+	}
+	g_queue_cv.notify_one();
+}
+
+std::shared_ptr<AsyncTextureJob> EnqueueAsync(
+	ID3D11Device *device,
+	const wchar_t *filename,
+	UINT bind_flags,
+	UINT misc_flags,
+	int color_space_override,
+	AsyncPreloadTier tier)
+{
+	auto job = std::make_shared<AsyncTextureJob>();
+	if (!device || !filename || !filename[0]) {
+		job->hr = E_INVALIDARG;
+		job->state.store(AsyncJobState::FAILED, std::memory_order_release);
+		return job;
+	}
+	if (misc_flags != 0 || g_init_failed.load(std::memory_order_acquire)) {
+		job->hr = E_NOTIMPL;
+		job->state.store(AsyncJobState::FALLBACK_SYNC, std::memory_order_release);
+		return job;
+	}
+
+	AsyncWorkItem item;
+	item.is_warmup = false;
+	item.device = device;
+	item.filename = filename;
+	item.bind_flags = bind_flags;
+	item.misc_flags = misc_flags;
+	item.color_space_override = color_space_override;
+	item.tier = tier;
+	item.job = job;
+
+	{
+		std::lock_guard<std::mutex> lock(g_queue_mutex);
+		EnsureWorkerStartedLocked();
+		if (tier == AsyncPreloadTier::ON_DEMAND)
+			g_async_queue.push_front(std::move(item));
+		else
+			g_async_queue.push_back(std::move(item));
+	}
+	g_queue_cv.notify_one();
+	return job;
+}
+
+bool QueryLocalVramUsage(UINT64 *out_usage_bytes, UINT64 *out_budget_bytes)
+{
+	std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
+	if (!lock.owns_lock() || !g_initialized.load(std::memory_order_acquire))
+		return false;
+	return QueryLocalVramLocked(out_usage_bytes, out_budget_bytes);
+}
+
+void WaitFenceOnImmediateContext(ID3D11Device *device, UINT64 fence_value)
+{
+	if (!device || fence_value == 0)
+		return;
+	if (g_shared_fence && g_shared_fence->GetCompletedValue() >= fence_value)
+		return;
+
+	ComPtr<ID3D11DeviceContext> imm_ctx;
+	ComPtr<ID3D11DeviceContext4> ctx4;
+	device->GetImmediateContext(&imm_ctx);
+	if (imm_ctx && SUCCEEDED(imm_ctx.As(&ctx4)) && g_shared_fence11)
+		ctx4->Wait(g_shared_fence11.Get(), fence_value);
 }
 
 void Shutdown()
@@ -930,6 +1318,7 @@ void Shutdown()
 	g_ds_queue.Reset();
 	g_ds_factory.Reset();
 	g_d12dev.Reset();
+	g_adapter3.Reset();
 	g_game_device = nullptr;
 	g_initialized.store(false, std::memory_order_release);
 }

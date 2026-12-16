@@ -2294,6 +2294,7 @@ static CustomResourcePool* ParseResourcePoolSection(const wchar_t* section_name)
 static void ParseResourceSections()
 {
 	// Edges point at entries of the maps cleared below:
+	ClearDirectStoragePreloadIndex();
 	ClearDeferredBindFlags();
 	customResourcePools.clear();
 	customResources.clear();
@@ -5074,6 +5075,7 @@ void LoadConfigFile()
 	ParseShaderOverrideSections();
 	ParseShaderRegexSections();
 	ParseTextureOverrideSections();
+	RebuildDirectStoragePreloadIndex();
 
 	// Build match_index_cound and match_vertex_count based cache for TextureOverride's
 	if (G->track_region_hashes)
@@ -5402,9 +5404,12 @@ void ReloadConfig(HackerDevice *device)
 		setlocale(LC_CTYPE, "en_US.UTF-8");
 
 		optimise_command_lists(device);
+		RebuildDirectStoragePreloadIndex();
 
 		MarkAllShadersDeferredUnprocessed();
 	}
+
+	PreloadAlreadyCreatedTextures(device->GetPassThroughOrigDevice1());
 
 	// Execute the [Constants] command list in the immediate context to
 	// initialise iniParams and perform any other custom initialisation the

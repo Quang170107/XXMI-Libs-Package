@@ -32,6 +32,7 @@ class ResourceCopyTarget;
 class ResourceFilterTarget;
 struct ResolvedResource;
 class SlotCache;
+namespace DirectStorageLoader { struct AsyncTextureJob; }
 
 struct InputLayoutElementOverride {
 	struct Match {
@@ -641,6 +642,10 @@ public:
 
 	wstring filename;
 	bool substantiated;
+	std::shared_ptr<DirectStorageLoader::AsyncTextureJob> async_job;
+	uint64_t ds_resident_bytes;
+	unsigned ds_last_used_frame;
+	bool ds_is_priority_asset;
 
 	// Used to override description when copying or synthesise resources
 	// from scratch:
@@ -681,6 +686,9 @@ public:
 	void ResetRuntimeState();
 	void CopyMetadataFrom(const CustomResource& src);
 	void expire(ID3D11Device *mOrigDevice1, ID3D11DeviceContext *mOrigContext1);
+	void StartPrefetchAsync(ID3D11Device *mOrigDevice1, D3D11_BIND_FLAG extra_bind_flags);
+	bool IsAsyncLoading() const;
+	void CancelAsyncLoad();
 
 private:
 	bool HasPNGsRGBChunk(wstring filename);
@@ -1270,6 +1278,7 @@ public:
 	StaticT* GetPoolObject(StaticT* static_object, CommandListState* state, bool is_assignment, Getter getter);
 
 	CustomResource* GetCustomResource(CommandListState* state, bool is_assignment = false);
+	CustomResource* GetStaticCustomResource() const { return static_custom_resource; }
 	CommandListVariable* GetPoolVariable(CommandListState* state, bool is_assignment = false);
 	ResourceFilter* GetSlotFilter() { return slot_filter ? slot_filter->ResolveFilter() : nullptr; };
 
@@ -2427,3 +2436,9 @@ private:
 	// token_end_pos points to the first character after the token, before any separators or whitespace.
 	bool GetTokenInternal(size_t pos, wstring* token, size_t* token_trimmed_end_pos = nullptr, PeekMode mode = PeekMode::Token);
 };
+
+void ClearDirectStoragePreloadIndex();
+void RebuildDirectStoragePreloadIndex();
+void PreloadCustomResourcesForHash(ID3D11Device *orig_device, uint32_t hash);
+void PreloadAlreadyCreatedTextures(ID3D11Device *orig_device);
+void TickDirectStorageMemoryBudget(ID3D11Device *orig_device, unsigned current_frame);

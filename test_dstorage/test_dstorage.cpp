@@ -341,6 +341,95 @@ static bool TestGddsRoundtrip(ID3D11Device *dev, ID3D11DeviceContext *ctx, const
 	return true;
 }
 
+static bool TestAsyncBatch(ID3D11Device *dev, ID3D11DeviceContext *ctx, int count, wchar_t **paths)
+{
+	std::printf("\n--- Testing Async Preload Batch (%d files) ---\n", count);
+
+	auto t_enq0 = std::chrono::high_resolution_clock::now();
+	std::vector<std::shared_ptr<DirectStorageLoader::AsyncTextureJob>> jobs;
+	jobs.reserve(count);
+	for (int i = 0; i < count; ++i) {
+		jobs.push_back(DirectStorageLoader::EnqueueAsync(
+			dev, paths[i], D3D11_BIND_SHADER_RESOURCE, 0, 0,
+			DirectStorageLoader::AsyncPreloadTier::PRIORITY_PRELOAD));
+	}
+	auto t_enq1 = std::chrono::high_resolution_clock::now();
+	const double enq_ms = std::chrono::duration<double, std::milli>(t_enq1 - t_enq0).count();
+	std::printf("Enqueue %d jobs took %.3f ms (non-blocking)\n", count, enq_ms);
+
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+	for (;;) {
+		bool all_done = true;
+		for (const auto &j : jobs) {
+			const auto st = j->state.load(std::memory_order_acquire);
+			if (st == DirectStorageLoader::AsyncJobState::PENDING ||
+			    st == DirectStorageLoader::AsyncJobState::LOADING) {
+				all_done = false;
+				break;
+			}
+		}
+		if (all_done)
+			break;
+		if (std::chrono::steady_clock::now() > deadline) {
+			std::printf("FAIL: Async batch timed out!\n");
+			return false;
+		}
+		Sleep(2);
+	}
+	const double total_ms = std::chrono::duration<double, std::milli>(
+		std::chrono::high_resolution_clock::now() - t_enq0).count();
+	std::printf("All %d async jobs completed in %.2f ms total\n", count, total_ms);
+
+	for (int i = 0; i < count; ++i) {
+		const auto st = jobs[i]->state.load(std::memory_order_acquire);
+		if (st == DirectStorageLoader::AsyncJobState::FALLBACK_SYNC) {
+			std::printf("  [%d] FALLBACK_SYNC (expected for multi-mip/unsupported): %ls\n", i, paths[i]);
+			continue;
+		}
+		if (st != DirectStorageLoader::AsyncJobState::READY) {
+			std::printf("FAIL: [%d] job failed with hr=0x%08X: %ls\n",
+			            i, static_cast<unsigned>(jobs[i]->hr), paths[i]);
+			return false;
+		}
+		ComPtr<ID3D11Resource> res_ds;
+		res_ds.Attach(jobs[i]->TakeResource());
+		DirectStorageLoader::WaitFenceOnImmediateContext(dev, jobs[i]->fence_value);
+
+		ComPtr<ID3D11Resource> res_tk;
+		if (FAILED(DirectX::CreateDDSTextureFromFileEx(
+				dev, paths[i], 0, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0,
+				DirectX::DDS_LOADER_DEFAULT, &res_tk, nullptr, nullptr))) {
+			std::printf("FAIL: DirectXTK load failed on [%d]\n", i);
+			return false;
+		}
+
+		ComPtr<ID3D11Texture2D> t_ds, t_tk;
+		res_ds.As(&t_ds);
+		res_tk.As(&t_tk);
+		std::vector<uint8_t> b_ds, b_tk;
+		uint32_t rb1 = 0, nr1 = 0, rb2 = 0, nr2 = 0;
+		if (!ReadTextureMip(dev, ctx, t_ds.Get(), 0, b_ds, rb1, nr1) ||
+		    !ReadTextureMip(dev, ctx, t_tk.Get(), 0, b_tk, rb2, nr2) ||
+		    b_ds != b_tk) {
+			std::printf("FAIL: [%d] async pixel mismatch vs DirectXTK\n", i);
+			return false;
+		}
+		if (jobs[i]->byte_size == 0) {
+			std::printf("FAIL: [%d] byte_size was 0!\n", i);
+			return false;
+		}
+		std::printf("  [%d] PASS async READY (%.1f MB) 100%% byte-identical: %ls\n",
+		            i, static_cast<double>(jobs[i]->byte_size) / (1024.0 * 1024.0), paths[i]);
+	}
+	UINT64 vram_usage = 0, vram_budget = 0;
+	if (DirectStorageLoader::QueryLocalVramUsage(&vram_usage, &vram_budget)) {
+		std::printf("VRAM after async batch: %llu MB / %llu MB budget\n",
+		            static_cast<unsigned long long>(vram_usage / (1024ull * 1024ull)),
+		            static_cast<unsigned long long>(vram_budget / (1024ull * 1024ull)));
+	}
+	return true;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
 	if (argc < 2) {
@@ -374,6 +463,8 @@ int wmain(int argc, wchar_t **argv)
 		std::printf("GPU: %ls (VendorId=0x%04X)\n", adesc.Description, adesc.VendorId);
 	}
 
+	DirectStorageLoader::WarmupAsync(dev.Get());
+
 	bool ok = true;
 	for (int i = 1; i < argc; ++i) {
 		if (!CompareTextures(dev.Get(), ctx.Get(), argv[i]))
@@ -381,6 +472,9 @@ int wmain(int argc, wchar_t **argv)
 	}
 
 	if (!TestGddsRoundtrip(dev.Get(), ctx.Get(), argv[1], L"test_roundtrip.gdds"))
+		ok = false;
+
+	if (!TestAsyncBatch(dev.Get(), ctx.Get(), argc - 1, argv + 1))
 		ok = false;
 
 	DirectStorageLoader::Shutdown();

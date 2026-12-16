@@ -18,6 +18,7 @@
 #include "ResourceHash.h"
 #include "ShaderRegex.h"
 #include "CommandList.h"
+#include "DirectStorageLoader.h"
 #include "Hunting.h"
 #include "ByteCodeReader.h"
 #include "com_ptr.hpp"
@@ -493,6 +494,7 @@ void HackerDevice::Create3DMigotoResources()
 	UnlockResourceCreationMode();
 
 	optimise_command_lists(this);
+	DirectStorageLoader::WarmupAsync(_orig);
 }
 
 
@@ -2327,6 +2329,8 @@ HRESULT STDMETHODCALLTYPE HackerDevice::CreateTexture2D(const D3D11_TEXTURE2D_DE
 				G->mResourceInfo[hash].initial_data_used_in_hash = !!data_hash;
 			}
 		LeaveCriticalSection(&G->mCriticalSection);
+
+		PreloadCustomResourcesForHash(_orig, hash);
 	}
 
 	return hr;
@@ -2390,6 +2394,8 @@ HRESULT STDMETHODCALLTYPE HackerDevice::CreateTexture3D(const D3D11_TEXTURE3D_DE
 				G->mResourceInfo[hash].initial_data_used_in_hash = !!data_hash;
 			}
 		LeaveCriticalSection(&G->mCriticalSection);
+
+		PreloadCustomResourcesForHash(_orig, hash);
 	}
 
 	LogInfo("  returns result = %x\n", hr);
