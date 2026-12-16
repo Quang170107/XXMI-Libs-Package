@@ -411,6 +411,123 @@ static bool TestShadowGddsAutoResolution(ID3D11Device *dev, ID3D11DeviceContext 
 	return true;
 }
 
+static bool TestMaxTextureSizeSkip(ID3D11Device *dev, ID3D11DeviceContext *ctx, const wchar_t *gdds_path, const wchar_t *ref_dds_path)
+{
+	std::printf("\n--- Testing max_texture_size=128 Mip-Skipping on 256x256 .gdds ---\n");
+
+	ComPtr<ID3D11Resource> res_tk;
+	if (FAILED(DirectX::CreateDDSTextureFromFileEx(
+			dev, ref_dds_path, 0, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0,
+			DirectX::DDS_LOADER_DEFAULT, &res_tk, nullptr, nullptr))) {
+		std::printf("FAIL: DirectXTK reference load failed\n");
+		return false;
+	}
+	ComPtr<ID3D11Texture2D> tex_tk;
+	res_tk.As(&tex_tk);
+	D3D11_TEXTURE2D_DESC d_tk = {};
+	tex_tk->GetDesc(&d_tk);
+
+	auto cfg = DirectStorageLoader::GetConfig();
+	cfg.max_texture_size = 128;
+	DirectStorageLoader::SetConfig(cfg);
+
+	ComPtr<ID3D11Resource> res_ds;
+	HRESULT hr = DirectStorageLoader::CreateGddsTextureFromFileEx(
+		dev, gdds_path, D3D11_BIND_SHADER_RESOURCE, 0, 0, &res_ds);
+
+	cfg.max_texture_size = 0;
+	DirectStorageLoader::SetConfig(cfg);
+
+	if (FAILED(hr) || !res_ds) {
+		std::printf("FAIL: CreateGddsTextureFromFileEx(max_texture_size=128) failed: 0x%08X\n", static_cast<unsigned>(hr));
+		return false;
+	}
+
+	ComPtr<ID3D11Texture2D> tex_ds;
+	res_ds.As(&tex_ds);
+	D3D11_TEXTURE2D_DESC d_ds = {};
+	tex_ds->GetDesc(&d_ds);
+
+	if (d_ds.Width != d_tk.Width / 2 || d_ds.Height != d_tk.Height / 2 ||
+	    d_ds.MipLevels != d_tk.MipLevels - 1 || d_ds.Format != d_tk.Format) {
+		std::printf("FAIL: Skipped desc mismatch! expected=(%ux%u m=%u) got=(%ux%u m=%u)\n",
+		            d_tk.Width / 2, d_tk.Height / 2, d_tk.MipLevels - 1,
+		            d_ds.Width, d_ds.Height, d_ds.MipLevels);
+		return false;
+	}
+
+	for (UINT m = 0; m < d_ds.MipLevels; ++m) {
+		std::vector<uint8_t> b_tk, b_ds;
+		uint32_t rb1 = 0, nr1 = 0, rb2 = 0, nr2 = 0;
+		if (!ReadTextureMip(dev, ctx, tex_tk.Get(), m + 1, b_tk, rb1, nr1) ||
+		    !ReadTextureMip(dev, ctx, tex_ds.Get(), m, b_ds, rb2, nr2) ||
+		    b_tk != b_ds) {
+			std::printf("FAIL: Mip %u mismatch against reference mip %u\n", m, m + 1);
+			return false;
+		}
+	}
+
+	std::printf("PASS: max_texture_size=128 produced %ux%u mips=%u (100%% byte-identical to ref mips 1..%u)!\n",
+	            d_ds.Width, d_ds.Height, d_ds.MipLevels, d_tk.MipLevels - 1);
+	return true;
+}
+
+static bool TestPipelinedStress(ID3D11Device *dev, int total_jobs, int unique_count, const wchar_t *const *paths)
+{
+	std::printf("\n--- Testing In-Flight Pipelined Async Stress (%d jobs) ---\n", total_jobs);
+	const uint64_t batches_before = DirectStorageLoader::GetStats().batches_submitted;
+
+	auto t0 = std::chrono::high_resolution_clock::now();
+	std::vector<std::shared_ptr<DirectStorageLoader::AsyncTextureJob>> jobs;
+	jobs.reserve(total_jobs);
+	for (int i = 0; i < total_jobs; ++i) {
+		const auto tier = (i % 3 == 0)
+		                      ? DirectStorageLoader::AsyncPreloadTier::ON_DEMAND
+		                      : ((i % 3 == 1)
+		                             ? DirectStorageLoader::AsyncPreloadTier::PRIORITY_PRELOAD
+		                             : DirectStorageLoader::AsyncPreloadTier::SCENE_PRELOAD);
+		jobs.push_back(DirectStorageLoader::EnqueueAsync(
+			dev, paths[i % unique_count], D3D11_BIND_SHADER_RESOURCE, 0, 0, tier));
+	}
+
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+	for (;;) {
+		bool all_done = true;
+		for (const auto &j : jobs) {
+			const auto st = j->state.load(std::memory_order_acquire);
+			if (st == DirectStorageLoader::AsyncJobState::PENDING ||
+			    st == DirectStorageLoader::AsyncJobState::LOADING) {
+				all_done = false;
+				break;
+			}
+		}
+		if (all_done)
+			break;
+		if (std::chrono::steady_clock::now() > deadline) {
+			std::printf("FAIL: Pipelined stress timed out!\n");
+			return false;
+		}
+		Sleep(2);
+	}
+	const double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+
+	for (int i = 0; i < total_jobs; ++i) {
+		if (jobs[i]->state.load(std::memory_order_acquire) != DirectStorageLoader::AsyncJobState::READY) {
+			std::printf("FAIL: stress job[%d] state=%d hr=0x%08X\n",
+			            i, static_cast<int>(jobs[i]->state.load()), static_cast<unsigned>(jobs[i]->hr));
+			return false;
+		}
+		ComPtr<ID3D11Resource> res;
+		res.Attach(jobs[i]->TakeResource());
+		DirectStorageLoader::WaitFenceOnImmediateContext(dev, jobs[i]->fence_value);
+	}
+
+	const uint64_t batches_used = DirectStorageLoader::GetStats().batches_submitted - batches_before;
+	std::printf("PASS: %d jobs completed in %.2f ms across %llu pipelined batch(es)!\n",
+	            total_jobs, ms, static_cast<unsigned long long>(batches_used));
+	return batches_used >= 2;
+}
+
 static bool TestAsyncBatch(ID3D11Device *dev, ID3D11DeviceContext *ctx, int count, const wchar_t *const *paths)
 {
 	std::printf("\n--- Testing Multi-Tier Async Batch (%d files) ---\n", count);
@@ -666,7 +783,9 @@ static bool RunSelfTest(ID3D11Device *dev, ID3D11DeviceContext *ctx)
 		p_bc1_small.c_str(),
 		p_shadow_dds.c_str(),
 	};
+	ok = ok && TestMaxTextureSizeSkip(dev, ctx, p_shadow_gdds.c_str(), p_shadow_dds.c_str());
 	ok = ok && TestAsyncBatch(dev, ctx, 6, batch_paths);
+	ok = ok && TestPipelinedStress(dev, 36, 6, batch_paths);
 
 	std::printf("\n--- Testing Shutdown & Re-Initialization Lifecycle ---\n");
 	DirectStorageLoader::Shutdown();
@@ -685,7 +804,113 @@ static bool RunSelfTest(ID3D11Device *dev, ID3D11DeviceContext *ctx)
 	            static_cast<unsigned long long>(stats.failures),
 	            static_cast<unsigned long long>(stats.batches_submitted));
 
+	DirectStorageLoader::Shutdown();
 	fs::remove_all(tmp, ec);
+	return ok;
+}
+
+static bool RunBenchCase(
+	ID3D11Device *dev,
+	const std::vector<std::wstring> &files,
+	const char *label,
+	int gpu_decomp,
+	uint32_t cpu_threads,
+	uint32_t max_tex_size)
+{
+	DirectStorageLoader::Shutdown();
+	auto cfg = DirectStorageLoader::GetConfig();
+	cfg.enabled = true;
+	cfg.async_loading = true;
+	cfg.gdds_only = true;
+	cfg.gpu_decompression = gpu_decomp;
+	cfg.cpu_decompression_threads = cpu_threads;
+	cfg.max_texture_size = max_tex_size;
+	DirectStorageLoader::SetConfig(cfg);
+	DirectStorageLoader::WarmupAsync(dev);
+	Sleep(50);
+
+	const auto st0 = DirectStorageLoader::GetStats();
+	const auto t0 = std::chrono::high_resolution_clock::now();
+	std::vector<std::shared_ptr<DirectStorageLoader::AsyncTextureJob>> jobs;
+	jobs.reserve(files.size());
+	for (const auto &p : files) {
+		jobs.push_back(DirectStorageLoader::EnqueueAsync(
+			dev, p.c_str(), D3D11_BIND_SHADER_RESOURCE, 0, 0,
+			DirectStorageLoader::AsyncPreloadTier::ON_DEMAND));
+	}
+
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+	for (;;) {
+		bool all_done = true;
+		for (const auto &j : jobs) {
+			const auto st = j->state.load(std::memory_order_acquire);
+			if (st == DirectStorageLoader::AsyncJobState::PENDING ||
+			    st == DirectStorageLoader::AsyncJobState::LOADING) {
+				all_done = false;
+				break;
+			}
+		}
+		if (all_done)
+			break;
+		if (std::chrono::steady_clock::now() > deadline) {
+			std::printf("BENCH [%s]: TIMEOUT\n", label);
+			return false;
+		}
+		Sleep(1);
+	}
+
+	uint64_t ok_cnt = 0, fail_cnt = 0, total_bytes = 0;
+	for (const auto &j : jobs) {
+		if (j->state.load(std::memory_order_acquire) == DirectStorageLoader::AsyncJobState::READY) {
+			ComPtr<ID3D11Resource> res;
+			res.Attach(j->TakeResource());
+			DirectStorageLoader::WaitFenceOnImmediateContext(dev, j->fence_value);
+			total_bytes += j->byte_size;
+			++ok_cnt;
+		} else {
+			++fail_cnt;
+		}
+	}
+	const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+	const auto st1 = DirectStorageLoader::GetStats();
+	const double mb = static_cast<double>(total_bytes) / (1024.0 * 1024.0);
+	std::printf("BENCH %-34s | ok=%llu fail=%llu | data=%7.2f MB | wall=%7.2f ms (%.2f ms/tex, %.2f MB/s) | batches=%llu\n",
+	            label,
+	            static_cast<unsigned long long>(ok_cnt),
+	            static_cast<unsigned long long>(fail_cnt),
+	            mb,
+	            total_ms,
+	            ok_cnt ? (total_ms / static_cast<double>(ok_cnt)) : 0.0,
+	            total_ms > 0.0 ? (mb / (total_ms / 1000.0)) : 0.0,
+	            static_cast<unsigned long long>(st1.batches_submitted - st0.batches_submitted));
+	return fail_cnt == 0;
+}
+
+static bool RunBenchmark(ID3D11Device *dev, const wchar_t *target)
+{
+	std::vector<std::wstring> files;
+	std::error_code ec;
+	const fs::path p(target);
+	if (fs::is_directory(p, ec)) {
+		for (auto it = fs::recursive_directory_iterator(p, fs::directory_options::skip_permission_denied, ec);
+		     it != fs::recursive_directory_iterator() && files.size() < 48;
+		     it.increment(ec)) {
+			if (!ec && it->is_regular_file(ec) && _wcsicmp(it->path().extension().c_str(), L".gdds") == 0)
+				files.push_back(it->path().wstring());
+		}
+	} else if (fs::exists(p, ec)) {
+		files.push_back(p.wstring());
+	}
+	if (files.empty()) {
+		std::printf("FAIL: No .gdds files found at %ls\n", target);
+		return false;
+	}
+	std::printf("\n=== Benchmarking %zu .gdds file(s) from %ls ===\n", files.size(), target);
+	bool ok = true;
+	ok = ok && RunBenchCase(dev, files, "GPU_Decomp maxTex=0", 1, 0, 0);
+	ok = ok && RunBenchCase(dev, files, "CPU_Decomp(6t) maxTex=0", 0, 6, 0);
+	ok = ok && RunBenchCase(dev, files, "GPU_Decomp maxTex=2048", 1, 0, 2048);
+	ok = ok && RunBenchCase(dev, files, "CPU_Decomp(6t) maxTex=2048", 0, 6, 2048);
 	return ok;
 }
 
@@ -721,7 +946,9 @@ int wmain(int argc, wchar_t **argv)
 	DirectStorageLoader::WarmupAsync(dev.Get());
 
 	bool ok = true;
-	if (argc < 2 || !_wcsicmp(argv[1], L"--self-test")) {
+	if (argc >= 3 && !_wcsicmp(argv[1], L"--bench")) {
+		ok = RunBenchmark(dev.Get(), argv[2]);
+	} else if (argc < 2 || !_wcsicmp(argv[1], L"--self-test")) {
 		ok = RunSelfTest(dev.Get(), ctx.Get());
 	} else {
 		for (int i = 1; i < argc; ++i) {

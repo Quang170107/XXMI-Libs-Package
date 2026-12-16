@@ -5,6 +5,7 @@
 #define NOMINMAX
 #include <Windows.h>
 #include <d3d11.h>
+#include <DirectXTex.h>
 #include <dstorage.h>
 #include <wrl/client.h>
 
@@ -308,11 +309,259 @@ struct StreamChunk
 	std::vector<uint8_t> payload;
 };
 
+struct GpuCompressContext
+{
+	ComPtr<ID3D11Device> device;
+	std::mutex mutex;
+};
+
+bool IsBc6OrBc7(DXGI_FORMAT fmt)
+{
+	switch (fmt) {
+	case DXGI_FORMAT_BC6H_TYPELESS:
+	case DXGI_FORMAT_BC6H_UF16:
+	case DXGI_FORMAT_BC6H_SF16:
+	case DXGI_FORMAT_BC7_TYPELESS:
+	case DXGI_FORMAT_BC7_UNORM:
+	case DXGI_FORMAT_BC7_UNORM_SRGB:
+		return true;
+	default:
+		return false;
+	}
+}
+
+uint32_t ComputeFullMipCount(uint32_t width, uint32_t height)
+{
+	uint32_t mips = 1;
+	uint32_t w = width;
+	uint32_t h = height;
+	while ((w > 1u || h > 1u) && mips < kMaxMipLevels) {
+		w = (std::max)(1u, w >> 1);
+		h = (std::max)(1u, h >> 1);
+		++mips;
+	}
+	return mips;
+}
+
+bool AppendGdeflateStreamsForTightMip(
+	IDStorageCompressionCodec *codec,
+	DSTORAGE_COMPRESSION comp_setting,
+	const uint8_t *mip_data,
+	uint32_t row_bytes,
+	uint32_t num_rows,
+	std::vector<StreamChunk> &streams)
+{
+	const uint32_t rows_per_stream = (std::max)(1u, kMaxStreamUncompressedBytes / (row_bytes ? row_bytes : 1u));
+	for (uint32_t r = 0; r < num_rows; r += rows_per_stream) {
+		const uint32_t chunk_rows = (std::min)(rows_per_stream, num_rows - r);
+		const uint32_t uncomp_size = chunk_rows * row_bytes;
+		const uint8_t *src_ptr = mip_data + static_cast<uint64_t>(r) * row_bytes;
+
+		std::vector<uint8_t> comp_buf(codec->CompressBufferBound(uncomp_size));
+		size_t comp_size = 0;
+		HRESULT hr = codec->CompressBuffer(
+			src_ptr, uncomp_size, comp_setting,
+			comp_buf.data(), comp_buf.size(), &comp_size);
+		if (FAILED(hr))
+			return false;
+		comp_buf.resize(comp_size);
+		streams.push_back({0, static_cast<uint32_t>(comp_size), uncomp_size, std::move(comp_buf)});
+	}
+	return true;
+}
+
+bool AppendGeneratedTailMips(
+	IDStorageCompressionCodec *codec,
+	DSTORAGE_COMPRESSION comp_setting,
+	GpuCompressContext *gpu_ctx,
+	DXGI_FORMAT format,
+	uint32_t width,
+	uint32_t height,
+	const uint8_t *mip0_tight,
+	uint32_t mip0_row_bytes,
+	uint32_t mip0_num_rows,
+	std::vector<StreamChunk> &streams,
+	uint32_t &out_total_mips)
+{
+	const uint32_t full_mips = ComputeFullMipCount(width, height);
+	out_total_mips = 1;
+	if (full_mips <= 1u)
+		return true;
+
+	const bool is_bc = IsBlockCompressed(format);
+	const uint32_t elem_bytes = FormatElementBytes(format);
+	if (elem_bytes == 0)
+		return false;
+
+	DirectX::Image src_img = {};
+	src_img.width = width;
+	src_img.height = height;
+	src_img.format = format;
+	src_img.rowPitch = mip0_row_bytes;
+	src_img.slicePitch = static_cast<size_t>(mip0_row_bytes) * mip0_num_rows;
+	src_img.pixels = const_cast<uint8_t *>(mip0_tight);
+
+	DirectX::ScratchImage decomp_scratch;
+	const DirectX::Image *base_img = &src_img;
+	if (DirectX::IsCompressed(format)) {
+		if (FAILED(DirectX::Decompress(src_img, DXGI_FORMAT_UNKNOWN, decomp_scratch)))
+			return false;
+		base_img = decomp_scratch.GetImage(0, 0, 0);
+		if (!base_img)
+			return false;
+	}
+
+	DirectX::ScratchImage mip_chain;
+	if (FAILED(DirectX::GenerateMipMaps(
+			*base_img,
+			DirectX::TEX_FILTER_DEFAULT | DirectX::TEX_FILTER_FORCE_NON_WIC,
+			full_mips,
+			mip_chain))) {
+		return false;
+	}
+
+	const bool compressed_out = DirectX::IsCompressed(format);
+	const bool use_gpu_bc = compressed_out && IsBc6OrBc7(format) && gpu_ctx && gpu_ctx->device;
+
+	for (uint32_t m = 1; m < full_mips; ++m) {
+		const DirectX::Image *mip_img = mip_chain.GetImage(m, 0, 0);
+		if (!mip_img)
+			return false;
+
+		DirectX::ScratchImage comp_scratch;
+		const DirectX::Image *packed_img = mip_img;
+		if (compressed_out) {
+			HRESULT chr = E_FAIL;
+			if (use_gpu_bc && mip_img->width >= 4 && mip_img->height >= 4) {
+				std::lock_guard<std::mutex> lk(gpu_ctx->mutex);
+				chr = DirectX::Compress(
+					gpu_ctx->device.Get(),
+					*mip_img,
+					format,
+					DirectX::TEX_COMPRESS_DEFAULT,
+					1.0f,
+					comp_scratch);
+			}
+			if (FAILED(chr)) {
+				chr = DirectX::Compress(
+					*mip_img,
+					format,
+					DirectX::TEX_COMPRESS_DEFAULT,
+					DirectX::TEX_THRESHOLD_DEFAULT,
+					comp_scratch);
+			}
+			if (FAILED(chr))
+				return false;
+			packed_img = comp_scratch.GetImage(0, 0, 0);
+			if (!packed_img)
+				return false;
+		}
+
+		const uint32_t mw = static_cast<uint32_t>(mip_img->width);
+		const uint32_t mh = static_cast<uint32_t>(mip_img->height);
+		const uint32_t row_blocks = is_bc ? ((mw + 3u) / 4u) : mw;
+		const uint32_t num_rows = is_bc ? ((mh + 3u) / 4u) : mh;
+		const uint32_t tight_row_bytes = row_blocks * elem_bytes;
+
+		std::vector<uint8_t> tight_mip(static_cast<size_t>(tight_row_bytes) * num_rows);
+		for (uint32_t r = 0; r < num_rows; ++r) {
+			std::memcpy(
+				tight_mip.data() + static_cast<size_t>(r) * tight_row_bytes,
+				packed_img->pixels + static_cast<size_t>(r) * packed_img->rowPitch,
+				tight_row_bytes);
+		}
+
+		if (!AppendGdeflateStreamsForTightMip(codec, comp_setting, tight_mip.data(), tight_row_bytes, num_rows, streams))
+			return false;
+	}
+
+	out_total_mips = full_mips;
+	return true;
+}
+
+bool WriteGddsFile(
+	const fs::path &dst_path,
+	uint32_t width,
+	uint32_t height,
+	uint32_t mips,
+	DXGI_FORMAT format,
+	std::vector<StreamChunk> &streams,
+	uint64_t &out_bytes)
+{
+	if (streams.empty() || streams.size() > kMaxGddsStreams)
+		return false;
+
+	const uint32_t stream_count = static_cast<uint32_t>(streams.size());
+	uint64_t file_off = 148ull + static_cast<uint64_t>(stream_count) * 16ull;
+	for (auto &s : streams) {
+		s.offset = file_off;
+		file_off += s.compressed;
+	}
+
+	std::vector<uint8_t> header(148, 0);
+	std::memcpy(header.data(), "GDDS", 4);
+	const uint32_t dds_size = 124;
+	const uint32_t dds_flags = 0x1007u | (mips > 1 ? 0x20000u : 0u);
+	const uint32_t pf_size = 32;
+	const uint32_t pf_flags = 4;
+	const uint32_t fourcc = MakeFourCC('D', 'X', '1', '0');
+	const uint32_t fmt = static_cast<uint32_t>(format);
+	const uint32_t dim = D3D11_RESOURCE_DIMENSION_TEXTURE2D;
+	const uint32_t arr = 1;
+	std::memcpy(header.data() + 4, &dds_size, 4);
+	std::memcpy(header.data() + 8, &dds_flags, 4);
+	std::memcpy(header.data() + 12, &height, 4);
+	std::memcpy(header.data() + 16, &width, 4);
+	std::memcpy(header.data() + 28, &mips, 4);
+	std::memcpy(header.data() + 76, &pf_size, 4);
+	std::memcpy(header.data() + 80, &pf_flags, 4);
+	std::memcpy(header.data() + 84, &fourcc, 4);
+	std::memcpy(header.data() + 124, &stream_count, 4);
+	std::memcpy(header.data() + 128, &fmt, 4);
+	std::memcpy(header.data() + 132, &dim, 4);
+	std::memcpy(header.data() + 140, &arr, 4);
+
+	fs::path tmp_path = dst_path;
+	tmp_path += L".tmp";
+
+	FILE *f = nullptr;
+	if (_wfopen_s(&f, tmp_path.c_str(), L"wb") != 0 || !f)
+		return false;
+
+	bool write_ok = std::fwrite(header.data(), 1, header.size(), f) == header.size();
+	for (const auto &s : streams) {
+		if (!write_ok)
+			break;
+		uint8_t rec[16] = {};
+		std::memcpy(rec + 0, &s.offset, 8);
+		std::memcpy(rec + 8, &s.compressed, 4);
+		std::memcpy(rec + 12, &s.uncompressed, 4);
+		write_ok = (std::fwrite(rec, 1, 16, f) == 16);
+	}
+	for (const auto &s : streams) {
+		if (!write_ok)
+			break;
+		write_ok = (std::fwrite(s.payload.data(), 1, s.payload.size(), f) == s.payload.size());
+	}
+	std::fclose(f);
+
+	if (!write_ok || !MoveFileExW(tmp_path.c_str(), dst_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+		DeleteFileW(tmp_path.c_str());
+		return false;
+	}
+
+	out_bytes = file_off;
+	return true;
+}
+
 ConvertResult ConvertFile(
 	IDStorageCompressionCodec *codec,
+	GpuCompressContext *gpu_ctx,
+	DSTORAGE_COMPRESSION comp_setting,
 	const fs::path &src_path,
 	const fs::path &dst_path,
 	bool force,
+	bool generate_mipmaps,
 	uint64_t &out_in_bytes,
 	uint64_t &out_out_bytes)
 {
@@ -340,6 +589,9 @@ ConvertResult ConvertFile(
 	uint64_t cur_off = info.data_offset;
 
 	std::vector<StreamChunk> streams;
+	uint32_t mip0_row_bytes = 0;
+	uint32_t mip0_num_rows = 0;
+	uint64_t mip0_bytes = 0;
 	for (uint32_t m = 0; m < info.mips; ++m) {
 		const uint32_t mw = (std::max)(1u, info.width >> m);
 		const uint32_t mh = (std::max)(1u, info.height >> m);
@@ -351,90 +603,158 @@ ConvertResult ConvertFile(
 		if (cur_off + mip_bytes > raw.size())
 			return ConvertResult::SkippedUnsupported;
 
-		uint32_t rows_per_stream = (std::max)(1u, kMaxStreamUncompressedBytes / (row_bytes ? row_bytes : 1u));
-		for (uint32_t r = 0; r < num_rows; r += rows_per_stream) {
-			const uint32_t chunk_rows = (std::min)(rows_per_stream, num_rows - r);
-			const uint32_t uncomp_size = chunk_rows * row_bytes;
-			const uint8_t *src_ptr = raw.data() + cur_off + static_cast<uint64_t>(r) * row_bytes;
-
-			std::vector<uint8_t> comp_buf(codec->CompressBufferBound(uncomp_size));
-			size_t comp_size = 0;
-			HRESULT hr = codec->CompressBuffer(
-				src_ptr, uncomp_size, DSTORAGE_COMPRESSION_BEST_RATIO,
-				comp_buf.data(), comp_buf.size(), &comp_size);
-			if (FAILED(hr))
-				return ConvertResult::Failed;
-			comp_buf.resize(comp_size);
-			streams.push_back({0, static_cast<uint32_t>(comp_size), uncomp_size, std::move(comp_buf)});
+		if (m == 0) {
+			mip0_row_bytes = row_bytes;
+			mip0_num_rows = num_rows;
+			mip0_bytes = mip_bytes;
 		}
+
+		if (!AppendGdeflateStreamsForTightMip(codec, comp_setting, raw.data() + cur_off, row_bytes, num_rows, streams))
+			return ConvertResult::Failed;
 
 		cur_off += mip_bytes;
 	}
 
-	if (streams.empty() || streams.size() > kMaxGddsStreams)
+	uint32_t final_mips = info.mips;
+	if (generate_mipmaps && info.mips == 1 && (info.width > 1u || info.height > 1u)) {
+		uint32_t gen_mips = 1;
+		if (AppendGeneratedTailMips(
+				codec, comp_setting, gpu_ctx, info.format, info.width, info.height,
+				raw.data() + info.data_offset, mip0_row_bytes, mip0_num_rows,
+				streams, gen_mips)) {
+			final_mips = gen_mips;
+		}
+	}
+
+	if (streams.size() > kMaxGddsStreams)
 		return ConvertResult::SkippedUnsupported;
 
-	const uint32_t stream_count = static_cast<uint32_t>(streams.size());
-	uint64_t file_off = 148ull + static_cast<uint64_t>(stream_count) * 16ull;
-	for (auto &s : streams) {
-		s.offset = file_off;
-		file_off += s.compressed;
-	}
-
-	std::vector<uint8_t> header(148, 0);
-	std::memcpy(header.data(), "GDDS", 4);
-	const uint32_t dds_size = 124;
-	const uint32_t dds_flags = 0x1007u | (info.mips > 1 ? 0x20000u : 0u);
-	const uint32_t pf_size = 32;
-	const uint32_t pf_flags = 4;
-	const uint32_t fourcc = MakeFourCC('D', 'X', '1', '0');
-	const uint32_t fmt = static_cast<uint32_t>(info.format);
-	const uint32_t dim = D3D11_RESOURCE_DIMENSION_TEXTURE2D;
-	const uint32_t arr = 1;
-	std::memcpy(header.data() + 4, &dds_size, 4);
-	std::memcpy(header.data() + 8, &dds_flags, 4);
-	std::memcpy(header.data() + 12, &info.height, 4);
-	std::memcpy(header.data() + 16, &info.width, 4);
-	std::memcpy(header.data() + 28, &info.mips, 4);
-	std::memcpy(header.data() + 76, &pf_size, 4);
-	std::memcpy(header.data() + 80, &pf_flags, 4);
-	std::memcpy(header.data() + 84, &fourcc, 4);
-	std::memcpy(header.data() + 124, &stream_count, 4);
-	std::memcpy(header.data() + 128, &fmt, 4);
-	std::memcpy(header.data() + 132, &dim, 4);
-	std::memcpy(header.data() + 140, &arr, 4);
-
-	fs::path tmp_path = dst_path;
-	tmp_path += L".tmp";
-
-	FILE *f = nullptr;
-	if (_wfopen_s(&f, tmp_path.c_str(), L"wb") != 0 || !f)
+	if (!WriteGddsFile(dst_path, info.width, info.height, final_mips, info.format, streams, out_out_bytes))
 		return ConvertResult::Failed;
-
-	bool write_ok = std::fwrite(header.data(), 1, header.size(), f) == header.size();
-	for (const auto &s : streams) {
-		if (!write_ok)
-			break;
-		uint8_t rec[16] = {};
-		std::memcpy(rec + 0, &s.offset, 8);
-		std::memcpy(rec + 8, &s.compressed, 4);
-		std::memcpy(rec + 12, &s.uncompressed, 4);
-		write_ok = (std::fwrite(rec, 1, 16, f) == 16);
-	}
-	for (const auto &s : streams) {
-		if (!write_ok)
-			break;
-		write_ok = (std::fwrite(s.payload.data(), 1, s.payload.size(), f) == s.payload.size());
-	}
-	std::fclose(f);
-
-	if (!write_ok || !MoveFileExW(tmp_path.c_str(), dst_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-		DeleteFileW(tmp_path.c_str());
-		return ConvertResult::Failed;
-	}
 
 	out_in_bytes = raw.size();
-	out_out_bytes = file_off;
+	return ConvertResult::Converted;
+}
+
+bool ReadGddsMipsPrefix(const fs::path &p, uint32_t &out_mips)
+{
+	FILE *f = nullptr;
+	if (_wfopen_s(&f, p.c_str(), L"rb") != 0 || !f)
+		return false;
+	uint8_t hdr[148] = {};
+	const size_t got = std::fread(hdr, 1, sizeof(hdr), f);
+	std::fclose(f);
+	if (got < sizeof(hdr) || std::memcmp(hdr, "GDDS", 4) != 0)
+		return false;
+	std::memcpy(&out_mips, hdr + 28, 4);
+	return true;
+}
+
+ConvertResult UpgradeGddsFile(
+	IDStorageCompressionCodec *codec,
+	GpuCompressContext *gpu_ctx,
+	DSTORAGE_COMPRESSION comp_setting,
+	const fs::path &src_path,
+	const fs::path &dst_path,
+	bool force,
+	uint64_t &out_in_bytes,
+	uint64_t &out_out_bytes)
+{
+	out_in_bytes = 0;
+	out_out_bytes = 0;
+
+	if (!force && src_path == dst_path) {
+		uint32_t existing_mips = 0;
+		if (ReadGddsMipsPrefix(src_path, existing_mips) && existing_mips > 1u)
+			return ConvertResult::SkippedUpToDate;
+	}
+
+	std::vector<uint8_t> raw;
+	if (!ReadWholeFile(src_path, raw))
+		return ConvertResult::Failed;
+	if (raw.size() < 164 || std::memcmp(raw.data(), "GDDS", 4) != 0)
+		return ConvertResult::SkippedUnsupported;
+
+	uint32_t height = 0, width = 0, mips = 1, stream_count = 0, fmt_raw = 0, array_size = 1;
+	std::memcpy(&height, raw.data() + 12, 4);
+	std::memcpy(&width, raw.data() + 16, 4);
+	std::memcpy(&mips, raw.data() + 28, 4);
+	std::memcpy(&stream_count, raw.data() + 124, 4);
+	std::memcpy(&fmt_raw, raw.data() + 128, 4);
+	std::memcpy(&array_size, raw.data() + 140, 4);
+	if (mips == 0) mips = 1;
+	if (array_size == 0) array_size = 1;
+
+	if (array_size != 1 || width == 0 || height == 0 || stream_count == 0 || stream_count > kMaxGddsStreams)
+		return ConvertResult::SkippedUnsupported;
+	if (mips > 1u && !force)
+		return ConvertResult::SkippedUpToDate;
+	if (mips > 1u)
+		return ConvertResult::SkippedUpToDate;
+	if (ComputeFullMipCount(width, height) <= 1u)
+		return ConvertResult::SkippedUpToDate;
+
+	const DXGI_FORMAT format = static_cast<DXGI_FORMAT>(fmt_raw);
+	const uint32_t elem_bytes = FormatElementBytes(format);
+	if (elem_bytes == 0)
+		return ConvertResult::SkippedUnsupported;
+	const bool is_bc = IsBlockCompressed(format);
+	const uint32_t row_blocks0 = is_bc ? ((width + 3u) / 4u) : width;
+	const uint32_t num_rows0 = is_bc ? ((height + 3u) / 4u) : height;
+	const uint32_t row_bytes0 = row_blocks0 * elem_bytes;
+	const uint64_t expected_mip0_bytes = static_cast<uint64_t>(row_bytes0) * num_rows0;
+
+	const size_t records_end = 148 + static_cast<size_t>(stream_count) * 16;
+	if (raw.size() < records_end)
+		return ConvertResult::SkippedUnsupported;
+
+	std::vector<StreamChunk> streams;
+	streams.reserve(stream_count + 16);
+	uint64_t total_uncomp = 0;
+	for (uint32_t i = 0; i < stream_count; ++i) {
+		const uint8_t *rec = raw.data() + 148 + static_cast<size_t>(i) * 16;
+		StreamChunk sc;
+		std::memcpy(&sc.offset, rec + 0, 8);
+		std::memcpy(&sc.compressed, rec + 8, 4);
+		std::memcpy(&sc.uncompressed, rec + 12, 4);
+		if (sc.offset < records_end || sc.compressed == 0 || sc.uncompressed == 0 || sc.offset + sc.compressed > raw.size())
+			return ConvertResult::SkippedUnsupported;
+		// Preserve Mip 0 GDeflate payload verbatim (zero re-compression loss).
+		sc.payload.assign(raw.data() + sc.offset, raw.data() + sc.offset + sc.compressed);
+		total_uncomp += sc.uncompressed;
+		streams.push_back(std::move(sc));
+	}
+	if (total_uncomp != expected_mip0_bytes)
+		return ConvertResult::SkippedUnsupported;
+
+	std::vector<uint8_t> mip0_raw(static_cast<size_t>(expected_mip0_bytes));
+	uint64_t dst_off = 0;
+	for (const StreamChunk &sc : streams) {
+		size_t decomp_got = 0;
+		HRESULT hr = codec->DecompressBuffer(
+			sc.payload.data(), sc.compressed,
+			mip0_raw.data() + dst_off, sc.uncompressed, &decomp_got);
+		if (FAILED(hr) || decomp_got != sc.uncompressed)
+			return ConvertResult::Failed;
+		dst_off += sc.uncompressed;
+	}
+
+	uint32_t final_mips = 1;
+	if (!AppendGeneratedTailMips(
+			codec, comp_setting, gpu_ctx, format, width, height,
+			mip0_raw.data(), row_bytes0, num_rows0,
+			streams, final_mips) ||
+	    final_mips <= 1u) {
+		return ConvertResult::Failed;
+	}
+
+	if (streams.size() > kMaxGddsStreams)
+		return ConvertResult::SkippedUnsupported;
+
+	if (!WriteGddsFile(dst_path, width, height, final_mips, format, streams, out_out_bytes))
+		return ConvertResult::Failed;
+
+	out_in_bytes = raw.size();
 	return ConvertResult::Converted;
 }
 
@@ -443,9 +763,16 @@ void PrintUsage()
 	std::printf(
 		"dds2gdds - Pack 2D .dds textures into GDeflate .gdds for XXMI-Libs-DirectStorage\n"
 		"Usage:\n"
-		"  dds2gdds.exe <input.dds | directory> [output.gdds] [--threads N | -j N] [--force]\n\n"
+		"  dds2gdds.exe <input.dds | directory> [output.gdds] [options]\n"
+		"  dds2gdds.exe <input.gdds | directory> [output.gdds] --upgrade-gdds [options]\n\n"
+		"Options:\n"
+		"  --threads N | -j N             Worker thread count (default auto)\n"
+		"  --force | -f                   Overwrite existing up-to-date outputs\n"
+		"  --mipmaps | -m                 Generate full mipmap chain for 1-mip inputs\n"
+		"  --upgrade-gdds                 Add mipmaps in-place to existing 1-mip .gdds (lossless Mip 0)\n"
+		"  --compression fastest|default|best  GDeflate compression level (default: best)\n\n"
 		"Notes:\n"
-		"  - When given a directory, recursively creates sibling .gdds files next to .dds files.\n"
+		"  - When given a directory, recursively processes files in place / as siblings.\n"
 		"  - XXMI-Libs-DirectStorage auto-loads sibling .gdds files with zero INI edits.\n"
 		"  - Requires dstorage.dll and dstoragecore.dll next to dds2gdds.exe or in PATH.\n");
 }
@@ -459,16 +786,41 @@ int wmain(int argc, wchar_t **argv)
 		return 1;
 	}
 
+	HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
 	bool force = false;
+	bool generate_mipmaps = false;
+	bool upgrade_gdds = false;
+	DSTORAGE_COMPRESSION comp_setting = DSTORAGE_COMPRESSION_BEST_RATIO;
 	uint32_t requested_threads = 0;
 	std::vector<std::wstring> pos_args;
 	for (int i = 1; i < argc; ++i) {
 		if (!_wcsicmp(argv[i], L"--help") || !_wcsicmp(argv[i], L"-h") || !_wcsicmp(argv[i], L"/?")) {
 			PrintUsage();
+			if (SUCCEEDED(hr_com)) CoUninitialize();
 			return 0;
 		}
 		if (!_wcsicmp(argv[i], L"--force") || !_wcsicmp(argv[i], L"-f")) {
 			force = true;
+			continue;
+		}
+		if (!_wcsicmp(argv[i], L"--mipmaps") || !_wcsicmp(argv[i], L"-m")) {
+			generate_mipmaps = true;
+			continue;
+		}
+		if (!_wcsicmp(argv[i], L"--upgrade-gdds")) {
+			upgrade_gdds = true;
+			generate_mipmaps = true;
+			continue;
+		}
+		if ((!_wcsicmp(argv[i], L"--compression") || !_wcsicmp(argv[i], L"-c")) && i + 1 < argc) {
+			const wchar_t *lvl = argv[++i];
+			if (!_wcsicmp(lvl, L"fastest"))
+				comp_setting = DSTORAGE_COMPRESSION_FASTEST;
+			else if (!_wcsicmp(lvl, L"default"))
+				comp_setting = DSTORAGE_COMPRESSION_DEFAULT;
+			else
+				comp_setting = DSTORAGE_COMPRESSION_BEST_RATIO;
 			continue;
 		}
 		if ((!_wcsicmp(argv[i], L"--threads") || !_wcsicmp(argv[i], L"-j")) && i + 1 < argc) {
@@ -482,12 +834,14 @@ int wmain(int argc, wchar_t **argv)
 
 	if (pos_args.empty()) {
 		PrintUsage();
+		if (SUCCEEDED(hr_com)) CoUninitialize();
 		return 1;
 	}
 
 	CreateCodecFn pfn_codec = LoadGDeflateCodecFactory();
 	if (!pfn_codec) {
 		std::fprintf(stderr, "ERROR: Failed to initialize GDeflate codec from dstorage.dll\n");
+		if (SUCCEEDED(hr_com)) CoUninitialize();
 		return 1;
 	}
 
@@ -495,9 +849,11 @@ int wmain(int argc, wchar_t **argv)
 	std::error_code ec;
 	if (!fs::exists(input, ec)) {
 		std::fwprintf(stderr, L"ERROR: Input path does not exist: %ls\n", input.c_str());
+		if (SUCCEEDED(hr_com)) CoUninitialize();
 		return 1;
 	}
 
+	const wchar_t *target_ext = upgrade_gdds ? L".gdds" : L".dds";
 	std::vector<std::pair<fs::path, fs::path>> jobs;
 	if (fs::is_directory(input, ec)) {
 		for (auto it = fs::recursive_directory_iterator(input, fs::directory_options::skip_permission_denied, ec);
@@ -506,7 +862,7 @@ int wmain(int argc, wchar_t **argv)
 			if (ec || !it->is_regular_file(ec))
 				continue;
 			const fs::path p = it->path();
-			if (_wcsicmp(p.extension().c_str(), L".dds") == 0) {
+			if (_wcsicmp(p.extension().c_str(), target_ext) == 0) {
 				fs::path out = p;
 				out.replace_extension(L".gdds");
 				jobs.emplace_back(p, std::move(out));
@@ -530,11 +886,30 @@ int wmain(int argc, wchar_t **argv)
 	else
 		num_threads = (std::min)(num_threads, static_cast<uint32_t>(jobs.size()));
 
+	GpuCompressContext gpu_ctx;
+	if (generate_mipmaps) {
+		// Load System32's d3d11.dll explicitly so running next to XXMI's wrapper d3d11.dll never hijacks us.
+		if (HMODULE h_d3d11 = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+			typedef HRESULT(WINAPI *D3D11CreateDeviceFn)(
+				IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL *, UINT, UINT,
+				ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
+			auto pfn_d3d11_create = reinterpret_cast<D3D11CreateDeviceFn>(
+				reinterpret_cast<void *>(GetProcAddress(h_d3d11, "D3D11CreateDevice")));
+			if (pfn_d3d11_create) {
+				const D3D_FEATURE_LEVEL fls[] = {D3D_FEATURE_LEVEL_11_0};
+				D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+				pfn_d3d11_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 1, D3D11_SDK_VERSION, &gpu_ctx.device, &fl, nullptr);
+			}
+		}
+	}
+
+	const UINT32 codec_threads = (num_threads > 1) ? 1u : 0u;
 	std::vector<ComPtr<IDStorageCompressionCodec>> codecs(num_threads);
 	for (uint32_t t = 0; t < num_threads; ++t) {
-		if (FAILED(pfn_codec(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, 0, IID_PPV_ARGS(&codecs[t]))) || !codecs[t]) {
+		if (FAILED(pfn_codec(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, codec_threads, IID_PPV_ARGS(&codecs[t]))) || !codecs[t]) {
 			if (t == 0) {
 				std::fprintf(stderr, "ERROR: DStorageCreateCompressionCodec failed\n");
+				if (SUCCEEDED(hr_com)) CoUninitialize();
 				return 1;
 			}
 			num_threads = t;
@@ -557,7 +932,9 @@ int wmain(int argc, wchar_t **argv)
 				break;
 			const auto &job = jobs[idx];
 			uint64_t in_b = 0, out_b = 0;
-			const ConvertResult res = ConvertFile(codec, job.first, job.second, force, in_b, out_b);
+			const ConvertResult res = upgrade_gdds
+			                              ? UpgradeGddsFile(codec, &gpu_ctx, comp_setting, job.first, job.second, force, in_b, out_b)
+			                              : ConvertFile(codec, &gpu_ctx, comp_setting, job.first, job.second, force, generate_mipmaps, in_b, out_b);
 			switch (res) {
 			case ConvertResult::Converted:
 				converted.fetch_add(1, std::memory_order_relaxed);
@@ -615,5 +992,6 @@ int wmain(int argc, wchar_t **argv)
 	            static_cast<double>(total_out.load()) / (1024.0 * 1024.0),
 	            sec);
 
+	if (SUCCEEDED(hr_com)) CoUninitialize();
 	return f_cnt > 0 ? 1 : 0;
 }

@@ -5061,6 +5061,7 @@ void LoadConfigFile()
 		ds_cfg.async_loading = GetIniBool(L"DirectStorage", L"async_loading", true, NULL);
 		ds_cfg.prefer_shadow_gdds = GetIniBool(L"DirectStorage", L"prefer_shadow_gdds", true, NULL);
 		ds_cfg.gdds_only = GetIniBool(L"DirectStorage", L"gdds_only", false, NULL);
+		ds_cfg.max_texture_size = static_cast<uint32_t>((std::max)(0, GetIniInt(L"DirectStorage", L"max_texture_size", 0, NULL)));
 		ds_cfg.staging_buffer_mb = static_cast<uint32_t>((std::max)(0, GetIniInt(L"DirectStorage", L"staging_buffer_mb", 0, NULL)));
 		ds_cfg.gpu_decompression = GetIniInt(L"DirectStorage", L"gpu_decompression", -1, NULL);
 		ds_cfg.cpu_decompression_threads = static_cast<uint32_t>((std::max)(0, GetIniInt(L"DirectStorage", L"cpu_decompression_threads", 0, NULL)));

@@ -34,7 +34,8 @@ namespace
 
 constexpr uint32_t kMaxDStorageChunkBytes = 8u * 1024u * 1024u;
 constexpr uint32_t kDStorageQueueCapacity = 2048u;
-constexpr size_t kMaxRequestsPerSubmit = 1024u;
+constexpr size_t kMaxRequestsPerSubmit = 512u;
+constexpr size_t kMaxInFlightBatches = 3u;
 constexpr DWORD kDStorageTimeoutMs = 30000u;
 constexpr size_t kMaxAsyncBatchSize = 24u;
 constexpr uint32_t kPriorityPreloadVramPct = 80u;
@@ -95,6 +96,7 @@ ComPtr<IDStorageQueue> g_ds_mem_queue;
 ComPtr<ID3D12Fence> g_shared_fence;
 ComPtr<ID3D11Fence> g_shared_fence11;
 UINT64 g_fence_value = 0;
+HANDLE g_sync_event = nullptr;
 
 struct AtomicStats
 {
@@ -123,6 +125,7 @@ struct AsyncWorkItem
 
 std::mutex g_queue_mutex;
 std::condition_variable g_queue_cv;
+HANDLE g_queue_wake_event = nullptr;
 std::deque<AsyncWorkItem> g_q_ondemand;
 std::deque<AsyncWorkItem> g_q_priority;
 std::deque<AsyncWorkItem> g_q_scene;
@@ -348,7 +351,7 @@ bool EnsureInitializedLocked(ID3D11Device *device)
 
 	DSTORAGE_QUEUE_DESC mqd = {};
 	mqd.SourceType = DSTORAGE_REQUEST_SOURCE_MEMORY;
-	mqd.Capacity = 512u;
+	mqd.Capacity = 1024u;
 	mqd.Priority = DSTORAGE_PRIORITY_NORMAL;
 	mqd.Name = "xxmi-dstorage-mem";
 	mqd.Device = d12dev.Get();
@@ -359,6 +362,20 @@ bool EnsureInitializedLocked(ID3D11Device *device)
 		LogMsg("IDStorageFactory::CreateQueue(MEMORY) failed", hr);
 		g_init_failed.store(true, std::memory_order_release);
 		return false;
+	}
+
+	const char *gdeflate_path = gpu_decomp ? "AUTO" : "CPU_ONLY";
+	ComPtr<IDStorageQueue2> ds_q2;
+	if (SUCCEEDED(ds_queue.As(&ds_q2))) {
+		const DSTORAGE_COMPRESSION_SUPPORT sup = ds_q2->GetCompressionSupport(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE);
+		if ((sup & DSTORAGE_COMPRESSION_SUPPORT_GPU_OPTIMIZED) != 0)
+			gdeflate_path = "GPU_OPT";
+		else if ((sup & DSTORAGE_COMPRESSION_SUPPORT_GPU_FALLBACK) != 0)
+			gdeflate_path = "GPU_FB";
+		else if ((sup & DSTORAGE_COMPRESSION_SUPPORT_CPU_FALLBACK) != 0)
+			gdeflate_path = "CPU_FB";
+		else
+			gdeflate_path = "NONE";
 	}
 
 	ComPtr<ID3D12Fence> shared_fence;
@@ -396,6 +413,8 @@ bool EnsureInitializedLocked(ID3D11Device *device)
 		g_shared_fence = std::move(shared_fence);
 		g_shared_fence11 = std::move(shared_fence11);
 		g_fence_value = 0;
+		if (!g_sync_event)
+			g_sync_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	}
 
 	g_adapter3 = std::move(adapter3);
@@ -413,16 +432,19 @@ bool EnsureInitializedLocked(ID3D11Device *device)
 	char init_msg[512];
 	std::snprintf(
 		init_msg, sizeof(init_msg),
-		"Initialized (%s, %s, budget=%lluMB, staging=%uMB, softCap=%lluMB, gpuDecomp=%s, cpuThreads=%u, submitThreads=%u, qCap=%u)",
+		"Initialized (%s, %s, budget=%lluMB, staging=%uMB, softCap=%lluMB, maxTex=%u, gpuDecomp=%s [%s], cpuThreads=%u, submitThreads=%u, qCap=%u, inFlight=%zu)",
 		adapter_utf8[0] ? adapter_utf8 : "Unknown GPU",
 		is_uma ? "UMA" : "dGPU",
 		static_cast<unsigned long long>(budget_bytes / (1024ull * 1024ull)),
 		staging_mb,
 		static_cast<unsigned long long>(g_effective_soft_cap_bytes / (1024ull * 1024ull)),
+		cfg.max_texture_size,
 		gpu_decomp ? "ON" : "OFF",
+		gdeflate_path,
 		cpu_decomp_threads,
 		submit_threads,
-		kDStorageQueueCapacity);
+		kDStorageQueueCapacity,
+		kMaxInFlightBatches);
 	LogMsg(init_msg);
 	return true;
 }
@@ -986,12 +1008,24 @@ HRESULT PrepareGdds(
 	if (FAILED(hr))
 		return hr;
 
-	bool use_mem_dest = (mips[0].row_bytes % 256u) != 0;
+	const uint32_t max_tex_size = GetConfig().max_texture_size;
+	UINT skip_mips = 0;
+	if (max_tex_size > 0 && info.mips > 1 && info.total_uncompressed == expected_tight_total) {
+		while (skip_mips + 1 < info.mips &&
+		       ((info.width >> skip_mips) > max_tex_size || (info.height >> skip_mips) > max_tex_size)) {
+			++skip_mips;
+		}
+	}
+	const UINT eff_w = (std::max)(1u, info.width >> skip_mips);
+	const UINT eff_h = (std::max)(1u, info.height >> skip_mips);
+	const UINT eff_mips = info.mips - skip_mips;
+
+	bool use_mem_dest = (mips[skip_mips].row_bytes % 256u) != 0;
 	ComPtr<ID3D11Texture2D> d11;
 	ComPtr<ID3D12Resource> d12;
 	if (!use_mem_dest) {
 		HRESULT share_hr = S_OK;
-		if (!CreateSharedTexturePair(item.device, d12dev, info.width, info.height, info.mips, 1, final_format, item.bind_flags, d11, d12, &share_hr)) {
+		if (!CreateSharedTexturePair(item.device, d12dev, eff_w, eff_h, eff_mips, 1, final_format, item.bind_flags, d11, d12, &share_hr)) {
 			if (share_hr == E_INVALIDARG || share_hr == DXGI_ERROR_UNSUPPORTED)
 				use_mem_dest = true;
 			else
@@ -1001,29 +1035,34 @@ HRESULT PrepareGdds(
 
 	std::vector<PreparedRequest> reqs;
 	reqs.reserve(info.streams.size());
+	uint64_t kept_resident_bytes = expected_tight_total;
 
 	if (info.total_uncompressed == expected_tight_total) {
 		std::vector<MipMemSlice> mem_mips;
 		std::vector<MipMemSlice> tail_mips;
 		size_t total_mem_buf = 0;
+		kept_resident_bytes = 0;
 
 		if (use_mem_dest) {
-			mem_mips.resize(info.mips);
-			for (UINT m = 0; m < info.mips; ++m) {
-				mem_mips[m].subresource = m;
-				mem_mips[m].aligned_w = mips[m].aligned_w;
-				mem_mips[m].aligned_h = mips[m].aligned_h;
-				mem_mips[m].row_bytes = mips[m].row_bytes;
-				mem_mips[m].num_rows = mips[m].num_rows;
-				mem_mips[m].mem_offset = total_mem_buf;
-				mem_mips[m].byte_size = static_cast<uint32_t>(mips[m].tight_bytes);
+			mem_mips.resize(eff_mips);
+			for (UINT m = skip_mips; m < info.mips; ++m) {
+				const UINT dst_m = m - skip_mips;
+				mem_mips[dst_m].subresource = dst_m;
+				mem_mips[dst_m].aligned_w = mips[m].aligned_w;
+				mem_mips[dst_m].aligned_h = mips[m].aligned_h;
+				mem_mips[dst_m].row_bytes = mips[m].row_bytes;
+				mem_mips[dst_m].num_rows = mips[m].num_rows;
+				mem_mips[dst_m].mem_offset = total_mem_buf;
+				mem_mips[dst_m].byte_size = static_cast<uint32_t>(mips[m].tight_bytes);
 				total_mem_buf += static_cast<size_t>(mips[m].tight_bytes);
+				kept_resident_bytes += mips[m].tight_bytes;
 			}
 		} else {
-			for (UINT m = 0; m < info.mips; ++m) {
+			for (UINT m = skip_mips; m < info.mips; ++m) {
+				kept_resident_bytes += mips[m].tight_bytes;
 				if ((mips[m].row_bytes % 256u) != 0) {
 					MipMemSlice sl;
-					sl.subresource = m;
+					sl.subresource = m - skip_mips;
 					sl.aligned_w = mips[m].aligned_w;
 					sl.aligned_h = mips[m].aligned_h;
 					sl.row_bytes = mips[m].row_bytes;
@@ -1062,29 +1101,32 @@ HRESULT PrepareGdds(
 			if ((mip_acc % ml.row_bytes) != 0 || (s.uncompressed % ml.row_bytes) != 0)
 				return E_FAIL;
 
-			PreparedRequest req;
-			req.file_offset = s.offset;
-			req.file_bytes = s.compressed;
-			req.uncompressed_bytes = s.uncompressed;
-			req.compressed = true;
+			if (cur_mip >= skip_mips) {
+				const UINT dst_mip = cur_mip - skip_mips;
+				PreparedRequest req;
+				req.file_offset = s.offset;
+				req.file_bytes = s.compressed;
+				req.uncompressed_bytes = s.uncompressed;
+				req.compressed = true;
 
-			if (use_mem_dest) {
-				req.dest_memory = true;
-				req.mem_offset = mem_mips[cur_mip].mem_offset + static_cast<size_t>(mip_acc);
-			} else {
-				size_t tail_base = 0;
-				if (find_tail_offset(cur_mip, tail_base)) {
+				if (use_mem_dest) {
 					req.dest_memory = true;
-					req.mem_offset = tail_base + static_cast<size_t>(mip_acc);
+					req.mem_offset = mem_mips[dst_mip].mem_offset + static_cast<size_t>(mip_acc);
 				} else {
-					const UINT top_px = static_cast<UINT>((mip_acc / ml.row_bytes) * block_h);
-					const UINT bot_px = (std::min)(ml.aligned_h, static_cast<UINT>(((mip_acc + s.uncompressed) / ml.row_bytes) * block_h));
-					req.dest_memory = false;
-					req.subresource = cur_mip;
-					req.box = {0, top_px, 0, ml.aligned_w, bot_px, 1};
+					size_t tail_base = 0;
+					if (find_tail_offset(dst_mip, tail_base)) {
+						req.dest_memory = true;
+						req.mem_offset = tail_base + static_cast<size_t>(mip_acc);
+					} else {
+						const UINT top_px = static_cast<UINT>((mip_acc / ml.row_bytes) * block_h);
+						const UINT bot_px = (std::min)(ml.aligned_h, static_cast<UINT>(((mip_acc + s.uncompressed) / ml.row_bytes) * block_h));
+						req.dest_memory = false;
+						req.subresource = dst_mip;
+						req.box = {0, top_px, 0, ml.aligned_w, bot_px, 1};
+					}
 				}
+				reqs.push_back(req);
 			}
-			reqs.push_back(req);
 
 			mip_acc += s.uncompressed;
 			if (mip_acc == ml.tight_bytes) {
@@ -1096,7 +1138,7 @@ HRESULT PrepareGdds(
 			return E_FAIL;
 
 		out.is_mem_dest = use_mem_dest;
-		out.tex_desc = MakeTexture2DDesc(info.width, info.height, info.mips, final_format, item.bind_flags);
+		out.tex_desc = MakeTexture2DDesc(eff_w, eff_h, eff_mips, final_format, item.bind_flags);
 		if (total_mem_buf > 0)
 			out.mem_buffer.resize(total_mem_buf);
 		out.mem_mips = std::move(mem_mips);
@@ -1137,7 +1179,7 @@ HRESULT PrepareGdds(
 	out.d11 = std::move(d11);
 	out.d12 = std::move(d12);
 	out.ds_file = std::move(ds_file);
-	out.resident_bytes = expected_tight_total;
+	out.resident_bytes = kept_resident_bytes;
 	out.is_gdds = true;
 	out.requests = std::move(reqs);
 	return S_OK;
@@ -1165,15 +1207,27 @@ HRESULT PrepareDds(
 		return E_NOTIMPL;
 	const uint32_t block_h = is_bc ? 4u : 1u;
 
-	const uint32_t mip0_row_blocks = is_bc ? ((info.width + 3u) / 4u) : info.width;
-	const uint32_t mip0_row_bytes = mip0_row_blocks * elem_bytes;
+	const uint32_t max_tex_size = GetConfig().max_texture_size;
+	UINT skip_mips = 0;
+	if (max_tex_size > 0 && info.mips > 1) {
+		while (skip_mips + 1 < info.mips &&
+		       ((info.width >> skip_mips) > max_tex_size || (info.height >> skip_mips) > max_tex_size)) {
+			++skip_mips;
+		}
+	}
+	const UINT eff_w = (std::max)(1u, info.width >> skip_mips);
+	const UINT eff_h = (std::max)(1u, info.height >> skip_mips);
+	const UINT eff_mips = info.mips - skip_mips;
 
-	bool use_mem_dest = (mip0_row_bytes % 256u) != 0;
+	const uint32_t mip_skip_row_blocks = is_bc ? ((eff_w + 3u) / 4u) : eff_w;
+	const uint32_t mip_skip_row_bytes = mip_skip_row_blocks * elem_bytes;
+
+	bool use_mem_dest = (mip_skip_row_bytes % 256u) != 0;
 	ComPtr<ID3D11Texture2D> d11;
 	ComPtr<ID3D12Resource> d12;
 	if (!use_mem_dest) {
 		HRESULT share_hr = S_OK;
-		if (!CreateSharedTexturePair(item.device, d12dev, info.width, info.height, info.mips, 1, final_format, item.bind_flags, d11, d12, &share_hr)) {
+		if (!CreateSharedTexturePair(item.device, d12dev, eff_w, eff_h, eff_mips, 1, final_format, item.bind_flags, d11, d12, &share_hr)) {
 			if (share_hr == E_INVALIDARG || share_hr == DXGI_ERROR_UNSUPPORTED)
 				use_mem_dest = true;
 			else
@@ -1206,11 +1260,17 @@ HRESULT PrepareDds(
 		if (cur_offset + mip_bytes > file_size)
 			return E_FAIL;
 
+		if (m < skip_mips) {
+			cur_offset += mip_bytes;
+			continue;
+		}
+
+		const UINT dst_mip = m - skip_mips;
 		const bool mip_needs_mem = use_mem_dest || ((row_bytes % 256u) != 0);
 		size_t slice_base = 0;
 		if (mip_needs_mem) {
 			MipMemSlice sl;
-			sl.subresource = m;
+			sl.subresource = dst_mip;
 			sl.aligned_w = aligned_w;
 			sl.aligned_h = aligned_h;
 			sl.row_bytes = row_bytes;
@@ -1247,7 +1307,7 @@ HRESULT PrepareDds(
 				const UINT top_px = row_idx * block_h;
 				const UINT bot_px = (std::min)(aligned_h, (row_idx + chunk_rows) * block_h);
 				req.dest_memory = false;
-				req.subresource = m;
+				req.subresource = dst_mip;
 				req.box = {0, top_px, 0, aligned_w, bot_px, 1};
 			}
 			reqs.push_back(req);
@@ -1265,7 +1325,7 @@ HRESULT PrepareDds(
 	out.resident_bytes = total_resident_bytes;
 	out.is_gdds = false;
 	out.is_mem_dest = use_mem_dest;
-	out.tex_desc = MakeTexture2DDesc(info.width, info.height, info.mips, final_format, item.bind_flags);
+	out.tex_desc = MakeTexture2DDesc(eff_w, eff_h, eff_mips, final_format, item.bind_flags);
 	if (total_mem_buf > 0)
 		out.mem_buffer.resize(total_mem_buf);
 	out.mem_mips = std::move(mem_mips);
@@ -1396,19 +1456,23 @@ HRESULT FinalizeTailAndMemTexturesSubmitLocked(
 	if (FAILED(hr))
 		return hr;
 
-	HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	if (!ev)
-		return HRESULT_FROM_WIN32(GetLastError());
+	if (!g_sync_event) {
+		g_sync_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (!g_sync_event)
+			return HRESULT_FROM_WIN32(GetLastError());
+	}
+	ResetEvent(g_sync_event);
 
 	const UINT64 tail_fence = ++g_fence_value;
 	g_ds_mem_queue->EnqueueSignal(g_shared_fence.Get(), tail_fence);
-	q1->EnqueueSetEvent(ev);
+	q1->EnqueueSetEvent(g_sync_event);
 	g_ds_mem_queue->Submit();
 
-	DWORD wr = WaitForSingleObject(ev, kDStorageTimeoutMs);
-	CloseHandle(ev);
+	DWORD wr = WaitForSingleObject(g_sync_event, kDStorageTimeoutMs);
 
 	if (wr != WAIT_OBJECT_0) {
+		// Detach the timed-out event so DirectStorage cannot signal a reused handle later.
+		g_sync_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 		for (size_t i = 0; i < tail_d11s.size(); ++i)
 			KeepAliveOnTimeout(tail_d11s[i], tail_d12s[i]);
 		for (TailStaging &st : tail_buffers)
@@ -1424,15 +1488,6 @@ HRESULT FinalizeTailAndMemTexturesSubmitLocked(
 		return FAILED(rec.FirstFailure.HResult) ? rec.FirstFailure.HResult : E_FAIL;
 	}
 
-	if (g_shared_fence->GetCompletedValue() < tail_fence) {
-		HANDLE fence_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-		if (fence_ev) {
-			if (SUCCEEDED(g_shared_fence->SetEventOnCompletion(tail_fence, fence_ev)))
-				WaitForSingleObject(fence_ev, 500);
-			CloseHandle(fence_ev);
-		}
-	}
-
 	inout_fence_val = tail_fence;
 	return S_OK;
 }
@@ -1440,7 +1495,7 @@ HRESULT FinalizeTailAndMemTexturesSubmitLocked(
 HRESULT SubmitBatchSubmitLocked(
 	const std::vector<ComPtr<ID3D11Texture2D>> &d11s,
 	const std::vector<ComPtr<ID3D12Resource>> &d12s,
-	std::vector<PreparedTexture *> &items,
+	std::vector<PreparedTexture> &items,
 	UINT64 &out_fence_val)
 {
 	out_fence_val = 0;
@@ -1452,24 +1507,27 @@ HRESULT SubmitBatchSubmitLocked(
 	if (FAILED(hr))
 		return hr;
 
-	HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	if (!ev)
-		return HRESULT_FROM_WIN32(GetLastError());
+	if (!g_sync_event) {
+		g_sync_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (!g_sync_event)
+			return HRESULT_FROM_WIN32(GetLastError());
+	}
+	ResetEvent(g_sync_event);
 
 	const UINT64 fence_val = ++g_fence_value;
 	g_ds_queue->EnqueueSignal(g_shared_fence.Get(), fence_val);
-	q1->EnqueueSetEvent(ev);
+	q1->EnqueueSetEvent(g_sync_event);
 	g_ds_queue->Submit();
 	g_stats.batches_submitted.fetch_add(1, std::memory_order_relaxed);
 
-	DWORD wr = WaitForSingleObject(ev, kDStorageTimeoutMs);
-	CloseHandle(ev);
+	DWORD wr = WaitForSingleObject(g_sync_event, kDStorageTimeoutMs);
 
 	if (wr != WAIT_OBJECT_0) {
+		g_sync_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 		for (size_t i = 0; i < d11s.size(); ++i)
 			KeepAliveOnTimeout(d11s[i], d12s[i]);
-		for (PreparedTexture *pt : items)
-			KeepAliveBufferOnTimeout(std::move(pt->mem_buffer));
+		for (PreparedTexture &pt : items)
+			KeepAliveBufferOnTimeout(std::move(pt.mem_buffer));
 		LogMsg("DirectStorage queue wait timed out (resources kept alive)", HRESULT_FROM_WIN32(WAIT_TIMEOUT));
 		return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
 	}
@@ -1480,15 +1538,6 @@ HRESULT SubmitBatchSubmitLocked(
 		g_ds_queue->RetrieveErrorRecord(&rec);
 		LogMsg("DirectStorage request failed", rec.FirstFailure.HResult);
 		return FAILED(rec.FirstFailure.HResult) ? rec.FirstFailure.HResult : E_FAIL;
-	}
-
-	if (g_shared_fence->GetCompletedValue() < fence_val) {
-		HANDLE fence_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-		if (fence_ev) {
-			if (SUCCEEDED(g_shared_fence->SetEventOnCompletion(fence_val, fence_ev)))
-				WaitForSingleObject(fence_ev, 500);
-			CloseHandle(fence_ev);
-		}
 	}
 
 	out_fence_val = fence_val;
@@ -1520,76 +1569,21 @@ void FinishJobFromError(const std::shared_ptr<AsyncTextureJob> &job, HRESULT hr)
 	}
 }
 
-void SubmitSubBatch(ID3D12Device *d12dev, std::vector<PreparedTexture> &sub_batch, const std::chrono::steady_clock::time_point &batch_t0)
+struct InFlightBatch
 {
-	if (sub_batch.empty())
-		return;
-
+	HANDLE event = nullptr;
+	ComPtr<ID3D12Device> d12dev;
+	std::vector<PreparedTexture> items;
 	std::vector<ComPtr<ID3D11Texture2D>> d11s;
 	std::vector<ComPtr<ID3D12Resource>> d12s;
-	std::vector<PreparedTexture *> pt_ptrs;
-	d11s.reserve(sub_batch.size());
-	d12s.reserve(sub_batch.size());
-	pt_ptrs.reserve(sub_batch.size());
-
 	UINT64 fence_val = 0;
-	HRESULT batch_hr = E_FAIL;
-	{
-		std::lock_guard<std::mutex> submit_lock(g_submit_mutex);
-		bool enq_ok = true;
-		for (PreparedTexture &pt : sub_batch) {
-			if (!EnqueuePreparedRequestsSubmitLocked(pt)) {
-				enq_ok = false;
-				break;
-			}
-			if (pt.d11 && pt.d12) {
-				d11s.push_back(pt.d11);
-				d12s.push_back(pt.d12);
-			}
-			pt_ptrs.push_back(&pt);
-		}
-		batch_hr = enq_ok ? SubmitBatchSubmitLocked(d11s, d12s, pt_ptrs, fence_val) : E_ABORT;
-		if (SUCCEEDED(batch_hr))
-			batch_hr = FinalizeTailAndMemTexturesSubmitLocked(d12dev, pt_ptrs, fence_val);
-	}
+	std::chrono::steady_clock::time_point t0;
+};
 
-	if (SUCCEEDED(batch_hr)) {
-		const uint64_t total_us = static_cast<uint64_t>(
-			std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - batch_t0).count());
-		const uint64_t per_tex_us = sub_batch.empty() ? 0 : (total_us / sub_batch.size());
-		size_t gdds_cnt = 0;
-		size_t dds_cnt = 0;
-		for (PreparedTexture &pt : sub_batch) {
-			if (pt.item.job->cancelled.load(std::memory_order_acquire))
-				continue;
-			if (pt.is_gdds)
-				++gdds_cnt;
-			else
-				++dds_cnt;
-			pt.item.job->resource = pt.d11;
-			pt.item.job->fence_value = pt.is_mem_dest ? 0 : fence_val;
-			pt.item.job->byte_size = pt.resident_bytes;
-			pt.item.job->hr = S_OK;
-			pt.item.job->state.store(AsyncJobState::READY, std::memory_order_release);
-			RecordLoadSuccessStats(pt, per_tex_us);
-		}
-		const double ms = static_cast<double>(total_us) / 1000.0;
-		char msg[192];
-		std::snprintf(msg, sizeof(msg), "Async batch loaded %zu texture(s) [gdds=%zu, dds=%zu] in %.2f ms", sub_batch.size(), gdds_cnt, dds_cnt, ms);
-		LogMsg(msg);
-		return;
-	}
-
-	if (sub_batch.size() == 1 || batch_hr == HRESULT_FROM_WIN32(WAIT_TIMEOUT)) {
-		for (PreparedTexture &pt : sub_batch) {
-			if (!pt.item.job->cancelled.load(std::memory_order_acquire))
-				FinishJobFromError(pt.item.job, batch_hr);
-		}
-		return;
-	}
-
+void RetryBatchOneByOne(ID3D12Device *d12dev, std::vector<PreparedTexture> &items)
+{
 	size_t ok_count = 0;
-	for (PreparedTexture &pt : sub_batch) {
+	for (PreparedTexture &pt : items) {
 		if (pt.item.job->cancelled.load(std::memory_order_acquire))
 			continue;
 
@@ -1615,14 +1609,17 @@ void SubmitSubBatch(ID3D12Device *d12dev, std::vector<PreparedTexture> &sub_batc
 				one_d11.push_back(pt.d11);
 				one_d12.push_back(pt.d12);
 			}
-			std::vector<PreparedTexture *> one_ptr{&pt};
-			if (EnqueuePreparedRequestsSubmitLocked(pt)) {
-				one_hr = SubmitBatchSubmitLocked(one_d11, one_d12, one_ptr, one_fence);
+			std::vector<PreparedTexture> one_vec;
+			one_vec.push_back(std::move(pt));
+			std::vector<PreparedTexture *> one_ptr{&one_vec[0]};
+			if (EnqueuePreparedRequestsSubmitLocked(one_vec[0])) {
+				one_hr = SubmitBatchSubmitLocked(one_d11, one_d12, one_vec, one_fence);
 				if (SUCCEEDED(one_hr))
 					one_hr = FinalizeTailAndMemTexturesSubmitLocked(d12dev, one_ptr, one_fence);
 			} else {
 				one_hr = E_ABORT;
 			}
+			pt = std::move(one_vec[0]);
 		}
 		if (SUCCEEDED(one_hr)) {
 			const uint64_t one_us = static_cast<uint64_t>(
@@ -1640,12 +1637,177 @@ void SubmitSubBatch(ID3D12Device *d12dev, std::vector<PreparedTexture> &sub_batc
 	}
 	if (ok_count > 0) {
 		char msg[160];
-		std::snprintf(msg, sizeof(msg), "Async fallback isolated %zu/%zu texture(s)", ok_count, sub_batch.size());
+		std::snprintf(msg, sizeof(msg), "Async fallback isolated %zu/%zu texture(s)", ok_count, items.size());
 		LogMsg(msg);
 	}
 }
 
-void ProcessBatch(std::vector<AsyncWorkItem> &batch)
+void RetireInFlightBatch(
+	InFlightBatch &&slot,
+	std::deque<InFlightBatch> &in_flight,
+	std::vector<HANDLE> &free_events)
+{
+	DWORD wr = WaitForSingleObject(slot.event, kDStorageTimeoutMs);
+	if (wr != WAIT_OBJECT_0) {
+		for (size_t i = 0; i < slot.d11s.size(); ++i)
+			KeepAliveOnTimeout(slot.d11s[i], slot.d12s[i]);
+		for (PreparedTexture &pt : slot.items)
+			KeepAliveBufferOnTimeout(std::move(pt.mem_buffer));
+		LogMsg("DirectStorage queue wait timed out (resources kept alive)", HRESULT_FROM_WIN32(WAIT_TIMEOUT));
+		// Replace timed-out event rather than reusing it while GPU might still signal it.
+		HANDLE replacement = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (replacement)
+			free_events.push_back(replacement);
+		for (PreparedTexture &pt : slot.items) {
+			if (!pt.item.job->cancelled.load(std::memory_order_acquire))
+				FinishJobFromError(pt.item.job, HRESULT_FROM_WIN32(WAIT_TIMEOUT));
+		}
+		return;
+	}
+
+	free_events.push_back(slot.event);
+
+	HRESULT batch_hr = S_OK;
+	{
+		std::lock_guard<std::mutex> submit_lock(g_submit_mutex);
+		HANDLE err_evt = g_ds_queue ? g_ds_queue->GetErrorEvent() : nullptr;
+		if (err_evt && WaitForSingleObject(err_evt, 0) == WAIT_OBJECT_0) {
+			DSTORAGE_ERROR_RECORD rec = {};
+			g_ds_queue->RetrieveErrorRecord(&rec);
+			LogMsg("DirectStorage request failed", rec.FirstFailure.HResult);
+			batch_hr = FAILED(rec.FirstFailure.HResult) ? rec.FirstFailure.HResult : E_FAIL;
+		} else {
+			std::vector<PreparedTexture *> pt_ptrs;
+			pt_ptrs.reserve(slot.items.size());
+			for (PreparedTexture &pt : slot.items)
+				pt_ptrs.push_back(&pt);
+			batch_hr = FinalizeTailAndMemTexturesSubmitLocked(slot.d12dev.Get(), pt_ptrs, slot.fence_val);
+		}
+	}
+
+	if (SUCCEEDED(batch_hr)) {
+		const uint64_t total_us = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - slot.t0).count());
+		const uint64_t per_tex_us = slot.items.empty() ? 0 : (total_us / slot.items.size());
+		size_t gdds_cnt = 0;
+		size_t dds_cnt = 0;
+		for (PreparedTexture &pt : slot.items) {
+			if (pt.item.job->cancelled.load(std::memory_order_acquire))
+				continue;
+			if (pt.is_gdds)
+				++gdds_cnt;
+			else
+				++dds_cnt;
+			pt.item.job->resource = pt.d11;
+			pt.item.job->fence_value = pt.is_mem_dest ? 0 : slot.fence_val;
+			pt.item.job->byte_size = pt.resident_bytes;
+			pt.item.job->hr = S_OK;
+			pt.item.job->state.store(AsyncJobState::READY, std::memory_order_release);
+			RecordLoadSuccessStats(pt, per_tex_us);
+		}
+		const double ms = static_cast<double>(total_us) / 1000.0;
+		char msg[192];
+		std::snprintf(msg, sizeof(msg), "Async batch loaded %zu texture(s) [gdds=%zu, dds=%zu] in %.2f ms", slot.items.size(), gdds_cnt, dds_cnt, ms);
+		LogMsg(msg);
+		return;
+	}
+
+	if (slot.items.size() == 1) {
+		if (!slot.items[0].item.job->cancelled.load(std::memory_order_acquire))
+			FinishJobFromError(slot.items[0].item.job, batch_hr);
+		return;
+	}
+
+	// Drain other in-flight batches so g_ds_queue is quiescent before one-by-one isolation.
+	while (!in_flight.empty()) {
+		InFlightBatch other = std::move(in_flight.front());
+		in_flight.pop_front();
+		RetireInFlightBatch(std::move(other), in_flight, free_events);
+	}
+	RetryBatchOneByOne(slot.d12dev.Get(), slot.items);
+}
+
+void DrainCompletedInFlight(std::deque<InFlightBatch> &in_flight, std::vector<HANDLE> &free_events)
+{
+	while (!in_flight.empty() && WaitForSingleObject(in_flight.front().event, 0) == WAIT_OBJECT_0) {
+		InFlightBatch done = std::move(in_flight.front());
+		in_flight.pop_front();
+		RetireInFlightBatch(std::move(done), in_flight, free_events);
+	}
+}
+
+void SubmitSubBatchAsync(
+	ID3D12Device *d12dev,
+	std::vector<PreparedTexture> &sub_batch,
+	const std::chrono::steady_clock::time_point &batch_t0,
+	std::deque<InFlightBatch> &in_flight,
+	std::vector<HANDLE> &free_events)
+{
+	if (sub_batch.empty())
+		return;
+
+	DrainCompletedInFlight(in_flight, free_events);
+	while (in_flight.size() >= kMaxInFlightBatches || free_events.empty()) {
+		InFlightBatch oldest = std::move(in_flight.front());
+		in_flight.pop_front();
+		RetireInFlightBatch(std::move(oldest), in_flight, free_events);
+	}
+
+	InFlightBatch slot;
+	slot.event = free_events.back();
+	free_events.pop_back();
+	ResetEvent(slot.event);
+	slot.d12dev = d12dev;
+	slot.t0 = batch_t0;
+	slot.d11s.reserve(sub_batch.size());
+	slot.d12s.reserve(sub_batch.size());
+
+	HRESULT submit_hr = E_FAIL;
+	{
+		std::lock_guard<std::mutex> submit_lock(g_submit_mutex);
+		bool enq_ok = true;
+		for (PreparedTexture &pt : sub_batch) {
+			if (!EnqueuePreparedRequestsSubmitLocked(pt)) {
+				enq_ok = false;
+				break;
+			}
+			if (pt.d11 && pt.d12) {
+				slot.d11s.push_back(pt.d11);
+				slot.d12s.push_back(pt.d12);
+			}
+		}
+		if (enq_ok && g_ds_queue && g_shared_fence) {
+			ComPtr<IDStorageQueue1> q1;
+			submit_hr = g_ds_queue.As(&q1);
+			if (SUCCEEDED(submit_hr)) {
+				slot.fence_val = ++g_fence_value;
+				g_ds_queue->EnqueueSignal(g_shared_fence.Get(), slot.fence_val);
+				q1->EnqueueSetEvent(slot.event);
+				g_ds_queue->Submit();
+				g_stats.batches_submitted.fetch_add(1, std::memory_order_relaxed);
+			}
+		} else {
+			submit_hr = E_ABORT;
+		}
+	}
+
+	if (FAILED(submit_hr)) {
+		free_events.push_back(slot.event);
+		for (PreparedTexture &pt : sub_batch) {
+			if (!pt.item.job->cancelled.load(std::memory_order_acquire))
+				FinishJobFromError(pt.item.job, submit_hr);
+		}
+		return;
+	}
+
+	slot.items = std::move(sub_batch);
+	in_flight.push_back(std::move(slot));
+}
+
+void ProcessBatch(
+	std::vector<AsyncWorkItem> &batch,
+	std::deque<InFlightBatch> &in_flight,
+	std::vector<HANDLE> &free_events)
 {
 	if (batch.empty())
 		return;
@@ -1737,7 +1899,7 @@ void ProcessBatch(std::vector<AsyncWorkItem> &batch)
 		const size_t pt_reqs = pt.requests.size();
 		if (pt_reqs > kMaxRequestsPerSubmit) {
 			if (!sub_batch.empty()) {
-				SubmitSubBatch(d12dev.Get(), sub_batch, sub_t0);
+				SubmitSubBatchAsync(d12dev.Get(), sub_batch, sub_t0, in_flight, free_events);
 				sub_batch.clear();
 				req_count = 0;
 				sub_t0 = std::chrono::steady_clock::now();
@@ -1746,7 +1908,7 @@ void ProcessBatch(std::vector<AsyncWorkItem> &batch)
 			continue;
 		}
 		if (!sub_batch.empty() && req_count + pt_reqs > kMaxRequestsPerSubmit) {
-			SubmitSubBatch(d12dev.Get(), sub_batch, sub_t0);
+			SubmitSubBatchAsync(d12dev.Get(), sub_batch, sub_t0, in_flight, free_events);
 			sub_batch.clear();
 			req_count = 0;
 			sub_t0 = std::chrono::steady_clock::now();
@@ -1756,7 +1918,7 @@ void ProcessBatch(std::vector<AsyncWorkItem> &batch)
 	}
 
 	if (!sub_batch.empty())
-		SubmitSubBatch(d12dev.Get(), sub_batch, sub_t0);
+		SubmitSubBatchAsync(d12dev.Get(), sub_batch, sub_t0, in_flight, free_events);
 }
 
 bool PopFromQueue(std::deque<AsyncWorkItem> &q, std::vector<AsyncWorkItem> &batch, bool &only_preload_so_far)
@@ -1781,16 +1943,22 @@ void AsyncWorkerLoop()
 {
 	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 
+	std::deque<InFlightBatch> in_flight;
+	std::vector<HANDLE> free_events;
+	free_events.reserve(kMaxInFlightBatches);
+	for (size_t i = 0; i < kMaxInFlightBatches; ++i) {
+		HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (ev)
+			free_events.push_back(ev);
+	}
+
 	for (;;) {
+		DrainCompletedInFlight(in_flight, free_events);
+
 		std::vector<AsyncWorkItem> batch;
+		bool should_exit = false;
 		{
 			std::unique_lock<std::mutex> lock(g_queue_mutex);
-			g_queue_cv.wait(lock, []() {
-				return g_worker_stop || !g_q_ondemand.empty() || !g_q_priority.empty() || !g_q_scene.empty();
-			});
-
-			if (g_worker_stop && g_q_ondemand.empty() && g_q_priority.empty() && g_q_scene.empty())
-				break;
 
 			bool only_preload_so_far = true;
 			auto pop_all_tiers = [&]() {
@@ -1801,22 +1969,54 @@ void AsyncWorkerLoop()
 
 			pop_all_tiers();
 
-			if (!g_worker_stop && !batch.empty() && only_preload_so_far && batch.size() < kMaxAsyncBatchSize && g_q_ondemand.empty()) {
+			if (!g_worker_stop && !batch.empty() && in_flight.empty() && only_preload_so_far &&
+			    batch.size() < kMaxAsyncBatchSize && g_q_ondemand.empty()) {
 				g_queue_cv.wait_for(lock, std::chrono::milliseconds(1), [&]() {
 					const size_t queued = g_q_ondemand.size() + g_q_priority.size() + g_q_scene.size();
 					return g_worker_stop || !g_q_ondemand.empty() || queued + batch.size() >= kMaxAsyncBatchSize;
 				});
 				pop_all_tiers();
 			}
+
+			should_exit = g_worker_stop && batch.empty() && g_q_ondemand.empty() && g_q_priority.empty() && g_q_scene.empty();
 		}
 
-		if (!batch.empty())
-			ProcessBatch(batch);
+		if (should_exit)
+			break;
+
+		if (!batch.empty()) {
+			ProcessBatch(batch, in_flight, free_events);
+			continue;
+		}
+
+		HANDLE waits[2] = {};
+		DWORD wait_count = 0;
+		if (g_queue_wake_event)
+			waits[wait_count++] = g_queue_wake_event;
+		if (!in_flight.empty() && in_flight.front().event)
+			waits[wait_count++] = in_flight.front().event;
+		if (wait_count > 0)
+			WaitForMultipleObjects(wait_count, waits, FALSE, INFINITE);
+		else
+			Sleep(1);
+	}
+
+	while (!in_flight.empty()) {
+		InFlightBatch slot = std::move(in_flight.front());
+		in_flight.pop_front();
+		RetireInFlightBatch(std::move(slot), in_flight, free_events);
+	}
+
+	for (HANDLE ev : free_events) {
+		if (ev)
+			CloseHandle(ev);
 	}
 }
 
 void EnsureWorkerStartedLocked()
 {
+	if (!g_queue_wake_event)
+		g_queue_wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 	if (!g_worker_started) {
 		g_worker_stop = false;
 		g_worker_started = true;
@@ -1940,14 +2140,17 @@ HRESULT CreateGddsTextureFromFileEx(
 			d11s.push_back(pt.d11);
 			d12s.push_back(pt.d12);
 		}
-		std::vector<PreparedTexture *> pt_ptrs{&pt};
-		if (EnqueuePreparedRequestsSubmitLocked(pt)) {
-			hr = SubmitBatchSubmitLocked(d11s, d12s, pt_ptrs, fence_val);
+		std::vector<PreparedTexture> pt_vec;
+		pt_vec.push_back(std::move(pt));
+		std::vector<PreparedTexture *> pt_ptrs{&pt_vec[0]};
+		if (EnqueuePreparedRequestsSubmitLocked(pt_vec[0])) {
+			hr = SubmitBatchSubmitLocked(d11s, d12s, pt_vec, fence_val);
 			if (SUCCEEDED(hr))
 				hr = FinalizeTailAndMemTexturesSubmitLocked(d12dev.Get(), pt_ptrs, fence_val);
 		} else {
 			hr = E_ABORT;
 		}
+		pt = std::move(pt_vec[0]);
 	}
 	if (FAILED(hr))
 		return hr;
@@ -2028,14 +2231,17 @@ HRESULT CreateDdsTextureFromFileEx(
 			d11s.push_back(pt.d11);
 			d12s.push_back(pt.d12);
 		}
-		std::vector<PreparedTexture *> pt_ptrs{&pt};
-		if (EnqueuePreparedRequestsSubmitLocked(pt)) {
-			hr = SubmitBatchSubmitLocked(d11s, d12s, pt_ptrs, fence_val);
+		std::vector<PreparedTexture> pt_vec;
+		pt_vec.push_back(std::move(pt));
+		std::vector<PreparedTexture *> pt_ptrs{&pt_vec[0]};
+		if (EnqueuePreparedRequestsSubmitLocked(pt_vec[0])) {
+			hr = SubmitBatchSubmitLocked(d11s, d12s, pt_vec, fence_val);
 			if (SUCCEEDED(hr))
 				hr = FinalizeTailAndMemTexturesSubmitLocked(d12dev.Get(), pt_ptrs, fence_val);
 		} else {
 			hr = E_ABORT;
 		}
+		pt = std::move(pt_vec[0]);
 	}
 	if (FAILED(hr))
 		return hr;
@@ -2062,6 +2268,8 @@ void WarmupAsync(ID3D11Device *device)
 		std::lock_guard<std::mutex> lock(g_queue_mutex);
 		EnsureWorkerStartedLocked();
 		g_q_ondemand.push_front(std::move(item));
+		if (g_queue_wake_event)
+			SetEvent(g_queue_wake_event);
 	}
 	g_queue_cv.notify_one();
 }
@@ -2114,6 +2322,8 @@ std::shared_ptr<AsyncTextureJob> EnqueueAsync(
 			g_q_scene.push_back(std::move(item));
 			break;
 		}
+		if (g_queue_wake_event)
+			SetEvent(g_queue_wake_event);
 	}
 	g_queue_cv.notify_one();
 	return job;
@@ -2186,6 +2396,8 @@ void Shutdown()
 		drain_queue(g_q_scene);
 
 		g_worker_stop = true;
+		if (g_queue_wake_event)
+			SetEvent(g_queue_wake_event);
 		if (g_worker_started && g_worker_thread.joinable()) {
 			if (g_worker_thread.get_id() != std::this_thread::get_id())
 				worker_to_join = std::move(g_worker_thread);
@@ -2198,7 +2410,19 @@ void Shutdown()
 	if (worker_to_join.joinable())
 		worker_to_join.join();
 
+	{
+		std::lock_guard<std::mutex> qlock(g_queue_mutex);
+		if (g_queue_wake_event) {
+			CloseHandle(g_queue_wake_event);
+			g_queue_wake_event = nullptr;
+		}
+	}
+
 	std::scoped_lock locks(g_state_mutex, g_submit_mutex);
+	if (g_sync_event) {
+		CloseHandle(g_sync_event);
+		g_sync_event = nullptr;
+	}
 	g_shared_fence11.Reset();
 	g_shared_fence.Reset();
 	g_ds_mem_queue.Reset();

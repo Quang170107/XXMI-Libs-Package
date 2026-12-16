@@ -38,9 +38,9 @@ XXMI DLL significantly extends the original 3DMigoto INI scripting system with n
 
 This fork integrates Microsoft DirectStorage (`dstorage.dll` / `dstoragecore.dll`) for asynchronous NVMe texture streaming and GDeflate decompression:
 
-- **Async & Multi-Mip Support:** Streams single-mip and multi-mip 2D `.dds` / `.gdds` textures (with hybrid D3D11/D3D12 shared-handle zero-copy plus memory-staged fallback for formats like `BC7_UNORM` and tail mips).
+- **Async & Multi-Mip Pipelining:** Streams single-mip and multi-mip 2D `.dds` / `.gdds` textures using an in-flight ring (`kMaxInFlightBatches = 3`) with reusable OS events and GPU fence sync (plus hybrid D3D11/D3D12 shared-handle zero-copy and memory-staged fallback for formats like `BC7_UNORM` and tail mips).
 - **Zero-INI Shadow `.gdds` & `gdds_only` Mode:** When `prefer_shadow_gdds = true` (default), requesting `texture.dds` resolves to a sibling `texture.gdds` at INI parse time (as well as load time), so `.dds` files in `Mods/` can be safely deleted after packing without modifying mod `.ini` files. Setting `gdds_only = true` restricts DirectStorage strictly to `.gdds` assets (raw `.dds` falls back directly to DirectXTK).
-- **Hardware Auto-Profiling & LRU Eviction:** Detects UMA vs discrete GPU, adapter memory budget, and CPU count, with time-based idle eviction.
+- **Mip-Skipping (`max_texture_size`) & Hardware Auto-Profiling:** Optionally caps max uploaded mip dimension (e.g. `max_texture_size = 2048`) by skipping top mip levels on mipmapped textures to save UMA/VRAM bandwidth, alongside automatic UMA/dGPU detection and LRU idle eviction.
 
 ### Optional `[DirectStorage]` `d3dx.ini` Settings
 
@@ -50,6 +50,8 @@ enabled = true
 async_loading = true
 prefer_shadow_gdds = true
 gdds_only = false
+; 0 = full resolution; e.g. 2048 skips top mip(s) > 2048 on mipmapped textures
+max_texture_size = 0
 ; 0 = auto (32 MB UMA / <=8 GB VRAM, 64 MB dGPU >8 GB)
 staging_buffer_mb = 0
 ; -1 = auto (enabled), 0 = CPU only, 1 = force GPU decompression
@@ -64,12 +66,13 @@ scene_idle_seconds = 120
 priority_idle_seconds = 600
 ```
 
-### Packing Mods with `dds2gdds`
+### Packing & Mipmapping Mods with `dds2gdds`
 
-Place `dstorage.dll` and `dstoragecore.dll` next to `dds2gdds.exe` (or in `PATH`), then pack a mod folder recursively into sibling `.gdds` files:
+Place `dstorage.dll` and `dstoragecore.dll` next to `dds2gdds.exe` (or in `PATH`), then pack `.dds` textures into sibling `.gdds` files (add `--mipmaps` to generate full mipmaps for single-mip textures) or upgrade existing 1-mip `.gdds` files in-place with lossless Mip 0:
 
 ```powershell
-dds2gdds.exe "C:\Path\To\Mods" --threads 8
+dds2gdds.exe "C:\Path\To\Mods" --mipmaps --threads 8
+dds2gdds.exe "C:\Path\To\Mods" --upgrade-gdds --compression default --threads 12
 ```
 
 ## Building from Source
