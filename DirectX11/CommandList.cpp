@@ -7458,7 +7458,7 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 				                             ? static_cast<UINT>(override_bind_flags)
 				                             : static_cast<UINT>(this->bind_flags | bind_flags);
 				if (misc_flags == 0 && this->misc_flags == 0 && (needed_bind & ~job->created_bind_flags) == 0) {
-					ID3D11Resource *res = job->MaterializeOrTakeResource(mOrigDevice1);
+					ID3D11Resource *res = job->TakeResource();
 					if (res) {
 						DirectStorageLoader::WaitFenceOnImmediateContext(mOrigDevice1, job->fence_value);
 						this->bind_flags = (D3D11_BIND_FLAG)needed_bind;

@@ -8,7 +8,6 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
-#include <vector>
 
 namespace DirectStorageLoader
 {
@@ -39,7 +38,6 @@ struct DirectStorageConfig
 	uint32_t max_texture_size = 0;          // 0 = full res; >0 skips top mip(s) larger than this when mipmapped
 	uint32_t staging_buffer_mb = 0;         // 0 = auto (32 MB UMA / <=8GB, 64 MB dGPU >8GB)
 	int gpu_decompression = -1;             // -1 = auto (GPU on dGPU, CPU on UMA), 0 = CPU only, 1 = force GPU
-	int cpu_direct_upload = -1;             // -1 = auto (ON on UMA when gpu_decompression <= 0), 0 = D3D12 DirectStorage, 1 = force CPU-Direct native D3D11
 	uint32_t cpu_decompression_threads = 0; // 0 = auto
 	uint32_t submit_threads = 0;            // 0 = auto (2)
 	uint32_t vram_soft_cap_mb = 0;          // 0 = auto from adapter budget & UMA status
@@ -62,19 +60,6 @@ struct DirectStorageStats
 	uint64_t total_load_us = 0;
 };
 
-struct CpuDecodedTexture
-{
-	D3D11_TEXTURE2D_DESC desc = {};
-	std::vector<uint8_t> data;
-	UINT mip_count = 0;
-	size_t mip_offsets[16] = {};
-	UINT mip_row_pitches[16] = {};
-	UINT mip_slice_pitches[16] = {};
-	uint64_t pending_tracked_bytes = 0;
-
-	~CpuDecodedTexture();
-};
-
 struct AsyncTextureJob
 {
 	std::atomic<AsyncJobState> state{AsyncJobState::PENDING};
@@ -84,14 +69,11 @@ struct AsyncTextureJob
 	UINT64 byte_size = 0;
 	UINT created_bind_flags = 0;
 	Microsoft::WRL::ComPtr<ID3D11Resource> resource;
-	std::unique_ptr<CpuDecodedTexture> cpu_tex;
 
 	ID3D11Resource *TakeResource()
 	{
 		return resource.Detach();
 	}
-
-	ID3D11Resource *MaterializeOrTakeResource(ID3D11Device *device);
 };
 
 void SetConfig(const DirectStorageConfig &cfg);
