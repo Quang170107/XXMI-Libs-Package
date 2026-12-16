@@ -815,7 +815,8 @@ static bool RunBenchCase(
 	const char *label,
 	int gpu_decomp,
 	uint32_t cpu_threads,
-	uint32_t max_tex_size)
+	uint32_t max_tex_size,
+	uint32_t staging_mb)
 {
 	DirectStorageLoader::Shutdown();
 	auto cfg = DirectStorageLoader::GetConfig();
@@ -825,6 +826,7 @@ static bool RunBenchCase(
 	cfg.gpu_decompression = gpu_decomp;
 	cfg.cpu_decompression_threads = cpu_threads;
 	cfg.max_texture_size = max_tex_size;
+	cfg.staging_buffer_mb = staging_mb;
 	DirectStorageLoader::SetConfig(cfg);
 	DirectStorageLoader::WarmupAsync(dev);
 	Sleep(50);
@@ -907,10 +909,10 @@ static bool RunBenchmark(ID3D11Device *dev, const wchar_t *target)
 	}
 	std::printf("\n=== Benchmarking %zu .gdds file(s) from %ls ===\n", files.size(), target);
 	bool ok = true;
-	ok = ok && RunBenchCase(dev, files, "GPU_Decomp maxTex=0", 1, 0, 0);
-	ok = ok && RunBenchCase(dev, files, "CPU_Decomp(6t) maxTex=0", 0, 6, 0);
-	ok = ok && RunBenchCase(dev, files, "GPU_Decomp maxTex=2048", 1, 0, 2048);
-	ok = ok && RunBenchCase(dev, files, "CPU_Decomp(6t) maxTex=2048", 0, 6, 2048);
+	ok = ok && RunBenchCase(dev, files, "CPU_Decomp(6t, 32MB) maxTex=2048", 0, 6, 2048, 32);
+	ok = ok && RunBenchCase(dev, files, "CPU_Decomp(8t, 64MB) maxTex=2048", 0, 8, 2048, 64);
+	ok = ok && RunBenchCase(dev, files, "CPU_Decomp(8t, 64MB) maxTex=0", 0, 8, 0, 64);
+	ok = ok && RunBenchCase(dev, files, "GPU_Decomp(64MB) maxTex=2048", 1, 0, 2048, 64);
 	return ok;
 }
 

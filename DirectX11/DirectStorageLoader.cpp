@@ -35,6 +35,7 @@ namespace
 constexpr uint32_t kMaxDStorageChunkBytes = 8u * 1024u * 1024u;
 constexpr uint32_t kDStorageQueueCapacity = 2048u;
 constexpr size_t kMaxRequestsPerSubmit = 512u;
+constexpr uint64_t kMaxBytesPerSubmit = 64ull * 1024ull * 1024ull;
 constexpr size_t kMaxInFlightBatches = 3u;
 constexpr DWORD kDStorageTimeoutMs = 30000u;
 constexpr size_t kMaxAsyncBatchSize = 24u;
@@ -76,10 +77,12 @@ HMODULE g_h_dstorage = nullptr;
 HMODULE g_h_d3d12 = nullptr;
 
 std::mutex g_config_mutex;
+std::atomic<uint64_t> g_config_seq{0};
 DirectStorageConfig g_config;
 
 std::mutex g_state_mutex;
 std::mutex g_submit_mutex;
+std::vector<uint8_t> g_tail_scratch;
 std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_init_failed{false};
 
@@ -622,7 +625,7 @@ void KeepAliveBufferOnTimeout(std::vector<uint8_t> &&buf)
 
 bool ReadFilePrefix(const wchar_t *path, size_t max_bytes, std::vector<uint8_t> &out_buf, uint64_t &out_file_size)
 {
-	HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
 	if (h == INVALID_HANDLE_VALUE)
 		return false;
 	LARGE_INTEGER sz = {};
@@ -1366,14 +1369,23 @@ HRESULT FinalizeTailAndMemTexturesSubmitLocked(
 	std::vector<PreparedTexture *> &items,
 	UINT64 &inout_fence_val)
 {
-	struct TailStaging
+	struct PendingTailCopy
 	{
-		std::vector<uint8_t> pitched;
+		ID3D12Resource *d12 = nullptr;
+		UINT subresource = 0;
+		UINT aligned_w = 0;
+		UINT aligned_h = 0;
+		const uint8_t *src = nullptr;
+		uint32_t row_bytes = 0;
+		uint32_t num_rows = 0;
+		uint32_t row_pitch = 0;
+		size_t scratch_offset = 0;
+		UINT32 total_bytes = 0;
 	};
-	std::vector<TailStaging> tail_buffers;
+	std::vector<PendingTailCopy> tail_copies;
 	std::vector<ComPtr<ID3D11Texture2D>> tail_d11s;
 	std::vector<ComPtr<ID3D12Resource>> tail_d12s;
-	size_t mem_req_count = 0;
+	size_t total_scratch_bytes = 0;
 
 	for (PreparedTexture *pt : items) {
 		if (pt->is_mem_dest) {
@@ -1406,36 +1418,25 @@ HRESULT FinalizeTailAndMemTexturesSubmitLocked(
 			if (row_pitch < tm.row_bytes || total_bytes == 0)
 				return E_FAIL;
 
-			TailStaging st;
-			st.pitched.assign(static_cast<size_t>(total_bytes), 0);
-			const uint8_t *src = pt->mem_buffer.data() + tm.mem_offset;
-			for (uint32_t r = 0; r < tm.num_rows; ++r) {
-				std::memcpy(
-					st.pitched.data() + static_cast<size_t>(r) * row_pitch,
-					src + static_cast<size_t>(r) * tm.row_bytes,
-					tm.row_bytes);
-			}
-
-			DSTORAGE_REQUEST req = {};
-			req.Options.SourceType = DSTORAGE_REQUEST_SOURCE_MEMORY;
-			req.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION;
-			req.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_NONE;
-			req.Source.Memory.Source = st.pitched.data();
-			req.Source.Memory.Size = static_cast<UINT32>(total_bytes);
-			req.Destination.Texture.Resource = pt->d12.Get();
-			req.Destination.Texture.SubresourceIndex = tm.subresource;
-			req.Destination.Texture.Region = {0, 0, 0, tm.aligned_w, tm.aligned_h, 1};
-			req.UncompressedSize = static_cast<UINT32>(total_bytes);
-			g_ds_mem_queue->EnqueueRequest(&req);
-
-			tail_buffers.push_back(std::move(st));
-			++mem_req_count;
+			PendingTailCopy tc;
+			tc.d12 = pt->d12.Get();
+			tc.subresource = tm.subresource;
+			tc.aligned_w = tm.aligned_w;
+			tc.aligned_h = tm.aligned_h;
+			tc.src = pt->mem_buffer.data() + tm.mem_offset;
+			tc.row_bytes = tm.row_bytes;
+			tc.num_rows = tm.num_rows;
+			tc.row_pitch = row_pitch;
+			tc.scratch_offset = total_scratch_bytes;
+			tc.total_bytes = static_cast<UINT32>(total_bytes);
+			tail_copies.push_back(tc);
+			total_scratch_bytes += static_cast<size_t>(total_bytes);
 		}
 		tail_d11s.push_back(pt->d11);
 		tail_d12s.push_back(pt->d12);
 	}
 
-	if (mem_req_count == 0) {
+	if (tail_copies.empty()) {
 		bool any_shared = false;
 		for (const PreparedTexture *pt : items) {
 			if (!pt->is_mem_dest) {
@@ -1446,6 +1447,32 @@ HRESULT FinalizeTailAndMemTexturesSubmitLocked(
 		if (!any_shared)
 			inout_fence_val = 0;
 		return S_OK;
+	}
+
+	if (g_tail_scratch.size() < total_scratch_bytes)
+		g_tail_scratch.resize(total_scratch_bytes);
+
+	for (const PendingTailCopy &tc : tail_copies) {
+		uint8_t *dst = g_tail_scratch.data() + tc.scratch_offset;
+		std::memset(dst, 0, tc.total_bytes);
+		for (uint32_t r = 0; r < tc.num_rows; ++r) {
+			std::memcpy(
+				dst + static_cast<size_t>(r) * tc.row_pitch,
+				tc.src + static_cast<size_t>(r) * tc.row_bytes,
+				tc.row_bytes);
+		}
+
+		DSTORAGE_REQUEST req = {};
+		req.Options.SourceType = DSTORAGE_REQUEST_SOURCE_MEMORY;
+		req.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION;
+		req.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_NONE;
+		req.Source.Memory.Source = dst;
+		req.Source.Memory.Size = tc.total_bytes;
+		req.Destination.Texture.Resource = tc.d12;
+		req.Destination.Texture.SubresourceIndex = tc.subresource;
+		req.Destination.Texture.Region = {0, 0, 0, tc.aligned_w, tc.aligned_h, 1};
+		req.UncompressedSize = tc.total_bytes;
+		g_ds_mem_queue->EnqueueRequest(&req);
 	}
 
 	if (!g_ds_mem_queue || !g_shared_fence)
@@ -1475,8 +1502,7 @@ HRESULT FinalizeTailAndMemTexturesSubmitLocked(
 		g_sync_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 		for (size_t i = 0; i < tail_d11s.size(); ++i)
 			KeepAliveOnTimeout(tail_d11s[i], tail_d12s[i]);
-		for (TailStaging &st : tail_buffers)
-			KeepAliveBufferOnTimeout(std::move(st.pitched));
+		KeepAliveBufferOnTimeout(std::move(g_tail_scratch));
 		return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
 	}
 
@@ -1816,76 +1842,100 @@ void ProcessBatch(
 
 	ComPtr<ID3D12Device> d12dev;
 	ComPtr<IDStorageFactory> ds_factory;
-	std::vector<PreparedTexture> prepared;
-	prepared.reserve(batch.size());
+	bool init_ok = false;
+	bool priority_vram_high = false;
+	bool scene_vram_high = false;
+	ID3D11Device *first_dev = nullptr;
+	for (const AsyncWorkItem &item : batch) {
+		if (item.device) {
+			first_dev = item.device;
+			break;
+		}
+	}
 
 	{
 		std::lock_guard<std::mutex> state_lock(g_state_mutex);
-
-		for (AsyncWorkItem &item : batch) {
-			if (item.is_warmup) {
+		for (const AsyncWorkItem &item : batch) {
+			if (item.is_warmup)
 				EnsureInitializedLocked(item.device);
-				continue;
-			}
-			if (!item.job || item.job->cancelled.load(std::memory_order_acquire))
-				continue;
-
-			item.job->state.store(AsyncJobState::LOADING, std::memory_order_release);
-
-			if (item.misc_flags != 0) {
-				FinishJobFromError(item.job, E_NOTIMPL);
-				continue;
-			}
-
-			if (!EnsureInitializedLocked(item.device)) {
-				FinishJobFromError(item.job, E_NOTIMPL);
-				continue;
-			}
-
-			if (IsVramHighForPreloadStateLocked(item.tier)) {
-				FinishJobFromError(item.job, E_NOTIMPL);
-				continue;
-			}
-
+		}
+		if (first_dev && EnsureInitializedLocked(first_dev)) {
+			init_ok = true;
 			d12dev = g_d12dev;
 			ds_factory = g_ds_factory;
-			if (!d12dev || !ds_factory) {
-				FinishJobFromError(item.job, E_NOTIMPL);
-				continue;
-			}
-
-			PreparedTexture pt;
-			pt.item = item;
-			HRESULT hr = E_NOTIMPL;
-
-			if (HasExtensionNoCase(item.filename, L".gdds")) {
-				hr = PrepareGdds(item, item.filename, d12dev.Get(), ds_factory.Get(), pt);
-			} else if (HasExtensionNoCase(item.filename, L".dds")) {
-				std::wstring shadow_gdds;
-				if (TryResolveShadowGdds(item.filename, shadow_gdds)) {
-					hr = PrepareGdds(item, shadow_gdds, d12dev.Get(), ds_factory.Get(), pt);
-					if (SUCCEEDED(hr)) {
-						pt.used_shadow_gdds = true;
-					} else {
-						pt = PreparedTexture{};
-						pt.item = item;
-					}
-				}
-				if (!pt.used_shadow_gdds) {
-					if (GetConfig().gdds_only)
-						hr = E_NOTIMPL;
-					else
-						hr = PrepareDds(item, d12dev.Get(), ds_factory.Get(), pt);
-				}
-			}
-
-			if (FAILED(hr) || pt.requests.empty()) {
-				FinishJobFromError(item.job, FAILED(hr) ? hr : E_FAIL);
-				continue;
-			}
-
-			prepared.push_back(std::move(pt));
+			priority_vram_high = IsVramHighForPreloadStateLocked(AsyncPreloadTier::PRIORITY_PRELOAD);
+			scene_vram_high = IsVramHighForPreloadStateLocked(AsyncPreloadTier::SCENE_PRELOAD);
 		}
+	}
+
+	std::vector<PreparedTexture> prepared;
+	prepared.reserve(batch.size());
+	const bool gdds_only_cfg = GetConfig().gdds_only;
+
+	for (AsyncWorkItem &item : batch) {
+		if (item.is_warmup)
+			continue;
+		if (!item.job || item.job->cancelled.load(std::memory_order_acquire))
+			continue;
+
+		item.job->state.store(AsyncJobState::LOADING, std::memory_order_release);
+
+		if (item.misc_flags != 0) {
+			FinishJobFromError(item.job, E_NOTIMPL);
+			continue;
+		}
+
+		bool item_ok = init_ok && d12dev && ds_factory;
+		if (item_ok && item.device != first_dev) {
+			std::lock_guard<std::mutex> state_lock(g_state_mutex);
+			item_ok = EnsureInitializedLocked(item.device);
+			if (item_ok) {
+				d12dev = g_d12dev;
+				ds_factory = g_ds_factory;
+			}
+		}
+		if (!item_ok) {
+			FinishJobFromError(item.job, E_NOTIMPL);
+			continue;
+		}
+
+		if ((item.tier == AsyncPreloadTier::PRIORITY_PRELOAD && priority_vram_high) ||
+		    (item.tier == AsyncPreloadTier::SCENE_PRELOAD && scene_vram_high)) {
+			FinishJobFromError(item.job, E_NOTIMPL);
+			continue;
+		}
+
+		PreparedTexture pt;
+		pt.item = item;
+		HRESULT hr = E_NOTIMPL;
+
+		if (HasExtensionNoCase(item.filename, L".gdds")) {
+			hr = PrepareGdds(item, item.filename, d12dev.Get(), ds_factory.Get(), pt);
+		} else if (HasExtensionNoCase(item.filename, L".dds")) {
+			std::wstring shadow_gdds;
+			if (TryResolveShadowGdds(item.filename, shadow_gdds)) {
+				hr = PrepareGdds(item, shadow_gdds, d12dev.Get(), ds_factory.Get(), pt);
+				if (SUCCEEDED(hr)) {
+					pt.used_shadow_gdds = true;
+				} else {
+					pt = PreparedTexture{};
+					pt.item = item;
+				}
+			}
+			if (!pt.used_shadow_gdds) {
+				if (gdds_only_cfg)
+					hr = E_NOTIMPL;
+				else
+					hr = PrepareDds(item, d12dev.Get(), ds_factory.Get(), pt);
+			}
+		}
+
+		if (FAILED(hr) || pt.requests.empty()) {
+			FinishJobFromError(item.job, FAILED(hr) ? hr : E_FAIL);
+			continue;
+		}
+
+		prepared.push_back(std::move(pt));
 	}
 
 	if (prepared.empty())
@@ -1893,27 +1943,32 @@ void ProcessBatch(
 
 	std::vector<PreparedTexture> sub_batch;
 	size_t req_count = 0;
+	uint64_t batch_bytes = 0;
 	auto sub_t0 = t0;
 
 	for (PreparedTexture &pt : prepared) {
 		const size_t pt_reqs = pt.requests.size();
+		const uint64_t pt_bytes = pt.resident_bytes;
 		if (pt_reqs > kMaxRequestsPerSubmit) {
 			if (!sub_batch.empty()) {
 				SubmitSubBatchAsync(d12dev.Get(), sub_batch, sub_t0, in_flight, free_events);
 				sub_batch.clear();
 				req_count = 0;
+				batch_bytes = 0;
 				sub_t0 = std::chrono::steady_clock::now();
 			}
 			FinishJobFromError(pt.item.job, E_NOTIMPL);
 			continue;
 		}
-		if (!sub_batch.empty() && req_count + pt_reqs > kMaxRequestsPerSubmit) {
+		if (!sub_batch.empty() && (req_count + pt_reqs > kMaxRequestsPerSubmit || batch_bytes + pt_bytes > kMaxBytesPerSubmit)) {
 			SubmitSubBatchAsync(d12dev.Get(), sub_batch, sub_t0, in_flight, free_events);
 			sub_batch.clear();
 			req_count = 0;
+			batch_bytes = 0;
 			sub_t0 = std::chrono::steady_clock::now();
 		}
 		req_count += pt_reqs;
+		batch_bytes += pt_bytes;
 		sub_batch.push_back(std::move(pt));
 	}
 
@@ -2029,13 +2084,27 @@ void EnsureWorkerStartedLocked()
 void SetConfig(const DirectStorageConfig &cfg)
 {
 	std::lock_guard<std::mutex> lock(g_config_mutex);
+	g_config_seq.fetch_add(1, std::memory_order_release);
 	g_config = cfg;
+	g_config_seq.fetch_add(1, std::memory_order_release);
 }
 
 DirectStorageConfig GetConfig()
 {
-	std::lock_guard<std::mutex> lock(g_config_mutex);
-	return g_config;
+	DirectStorageConfig out;
+	for (;;) {
+		const uint64_t s1 = g_config_seq.load(std::memory_order_acquire);
+		if ((s1 & 1ull) != 0) {
+			std::this_thread::yield();
+			continue;
+		}
+		out = g_config;
+		std::atomic_thread_fence(std::memory_order_acquire);
+		const uint64_t s2 = g_config_seq.load(std::memory_order_relaxed);
+		if (s1 == s2)
+			break;
+	}
+	return out;
 }
 
 DirectStorageStats GetStats()
@@ -2419,6 +2488,8 @@ void Shutdown()
 	}
 
 	std::scoped_lock locks(g_state_mutex, g_submit_mutex);
+	g_tail_scratch.clear();
+	g_tail_scratch.shrink_to_fit();
 	if (g_sync_event) {
 		CloseHandle(g_sync_event);
 		g_sync_event = nullptr;

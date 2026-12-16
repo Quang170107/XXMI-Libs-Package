@@ -7403,7 +7403,7 @@ bool CustomResource::IsAsyncLoading() const
 
 void CustomResource::StartPrefetchAsync(ID3D11Device *mOrigDevice1, D3D11_BIND_FLAG extra_bind_flags)
 {
-	if (!mOrigDevice1)
+	if (!mOrigDevice1 || substantiated || ds_fallback_sync)
 		return;
 	const DirectStorageLoader::DirectStorageConfig cfg = DirectStorageLoader::GetConfig();
 	if (!cfg.enabled || !cfg.async_loading)
@@ -7436,6 +7436,9 @@ void CustomResource::StartPrefetchAsync(ID3D11Device *mOrigDevice1, D3D11_BIND_F
 void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 		D3D11_BIND_FLAG bind_flags, D3D11_RESOURCE_MISC_FLAG misc_flags)
 {
+	if (substantiated)
+		return;
+
 	bool restore_create_mode = false;
 
 	{
@@ -7462,7 +7465,6 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 						this->resource = res;
 						this->device = mOrigDevice1;
 						this->is_null = false;
-						this->substantiated = true;
 						this->ds_is_priority_asset = IsPriorityCharacterOrEquipment(this->name);
 						this->ds_last_used_us = G->gSystemTickCount;
 						if (job->byte_size > 0) {
@@ -7474,6 +7476,7 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 							std::lock_guard<std::mutex> lock(g_async_cr_mutex);
 							async_job.reset();
 						}
+						this->substantiated = true;
 						return;
 					}
 				} else {
@@ -7500,13 +7503,6 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 			}
 		}
 	}
-
-	// We only allow a custom resource to be substantiated once. Otherwise
-	// we could end up reloading it again if it is later set to null. Also
-	// prevents us from endlessly retrying to load a custom resource from a
-	// file that doesn't exist:
-	if (substantiated)
-		return;
 
 	// If this custom resource has already been set through other means we
 	// won't overwrite it:
