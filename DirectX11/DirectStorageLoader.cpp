@@ -35,7 +35,6 @@ namespace
 constexpr uint32_t kMaxDStorageChunkBytes = 8u * 1024u * 1024u;
 constexpr uint32_t kDStorageQueueCapacity = 2048u;
 constexpr size_t kMaxRequestsPerSubmit = 512u;
-constexpr uint64_t kMaxBytesPerSubmit = 64ull * 1024ull * 1024ull;
 constexpr size_t kMaxInFlightBatches = 3u;
 constexpr DWORD kDStorageTimeoutMs = 30000u;
 constexpr size_t kMaxAsyncBatchSize = 24u;
@@ -93,6 +92,8 @@ ComPtr<IDStorageFactory> g_ds_factory;
 bool g_is_uma = true;
 UINT64 g_detected_vram_budget = 0;
 UINT64 g_effective_soft_cap_bytes = 1024ull * 1024ull * 1024ull;
+UINT64 g_staging_buffer_bytes = 32ull * 1024ull * 1024ull;
+bool g_gpu_decomp_active = false;
 
 ComPtr<IDStorageQueue> g_ds_queue;
 ComPtr<IDStorageQueue> g_ds_mem_queue;
@@ -100,6 +101,11 @@ ComPtr<ID3D12Fence> g_shared_fence;
 ComPtr<ID3D11Fence> g_shared_fence11;
 UINT64 g_fence_value = 0;
 HANDLE g_sync_event = nullptr;
+// Dedicated fence for the memory (tail-mip) queue. Signalling the shared file-queue fence from a
+// second queue lets values go backwards while file batches are in flight, stalling every waiter.
+ComPtr<ID3D12Fence> g_tail_fence;
+UINT64 g_tail_fence_value = 0;
+HANDLE g_tail_fence_event = nullptr;
 
 struct AtomicStats
 {
@@ -303,11 +309,11 @@ bool EnsureInitializedLocked(ID3D11Device *device)
 	if (logical_cpus == 0)
 		logical_cpus = 4;
 
-	const uint32_t submit_threads = (cfg.submit_threads > 0) ? (std::clamp)(cfg.submit_threads, 1u, 8u) : 2u;
+	const uint32_t submit_threads = (cfg.submit_threads > 0) ? (std::clamp)(cfg.submit_threads, 1u, 8u) : 0u;
 	const uint32_t cpu_decomp_threads = (cfg.cpu_decompression_threads > 0)
 	                                        ? (std::clamp)(cfg.cpu_decompression_threads, 1u, 16u)
 	                                        : (std::clamp)(static_cast<uint32_t>(logical_cpus / 3u), 2u, 6u);
-	const bool gpu_decomp = (cfg.gpu_decompression != 0);
+	const bool gpu_decomp = (cfg.gpu_decompression > 0) || (cfg.gpu_decompression < 0 && !is_uma);
 
 	if (g_pfn_set_config1 != nullptr) {
 		DSTORAGE_CONFIGURATION1 dscfg = {};
@@ -397,6 +403,15 @@ bool EnsureInitializedLocked(ID3D11Device *device)
 		return false;
 	}
 
+	ComPtr<ID3D12Fence> tail_fence;
+	hr = d12dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&tail_fence));
+	if (FAILED(hr)) {
+		CloseHandle(fence_handle);
+		LogMsg("D3D12 CreateFence(tail) failed", hr);
+		g_init_failed.store(true, std::memory_order_release);
+		return false;
+	}
+
 	ComPtr<ID3D11Device5> d11v5;
 	ComPtr<ID3D11Fence> shared_fence11;
 	hr = device->QueryInterface(IID_PPV_ARGS(&d11v5));
@@ -416,8 +431,12 @@ bool EnsureInitializedLocked(ID3D11Device *device)
 		g_shared_fence = std::move(shared_fence);
 		g_shared_fence11 = std::move(shared_fence11);
 		g_fence_value = 0;
+		g_tail_fence = std::move(tail_fence);
+		g_tail_fence_value = 0;
 		if (!g_sync_event)
 			g_sync_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (!g_tail_fence_event)
+			g_tail_fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 	}
 
 	g_adapter3 = std::move(adapter3);
@@ -426,6 +445,8 @@ bool EnsureInitializedLocked(ID3D11Device *device)
 	g_game_device = device;
 	g_is_uma = is_uma;
 	g_detected_vram_budget = budget_bytes;
+	g_staging_buffer_bytes = static_cast<UINT64>(staging_mb) * 1024ull * 1024ull;
+	g_gpu_decomp_active = gpu_decomp;
 	g_effective_soft_cap_bytes = ComputeAutoSoftCapBytes(is_uma, budget_bytes, cfg.vram_soft_cap_mb);
 	g_initialized.store(true, std::memory_order_release);
 
@@ -1475,7 +1496,7 @@ HRESULT FinalizeTailAndMemTexturesSubmitLocked(
 		g_ds_mem_queue->EnqueueRequest(&req);
 	}
 
-	if (!g_ds_mem_queue || !g_shared_fence)
+	if (!g_ds_mem_queue || !g_tail_fence)
 		return E_ABORT;
 
 	ComPtr<IDStorageQueue1> q1;
@@ -1490,8 +1511,8 @@ HRESULT FinalizeTailAndMemTexturesSubmitLocked(
 	}
 	ResetEvent(g_sync_event);
 
-	const UINT64 tail_fence = ++g_fence_value;
-	g_ds_mem_queue->EnqueueSignal(g_shared_fence.Get(), tail_fence);
+	const UINT64 tail_fence = ++g_tail_fence_value;
+	g_ds_mem_queue->EnqueueSignal(g_tail_fence.Get(), tail_fence);
 	q1->EnqueueSetEvent(g_sync_event);
 	g_ds_mem_queue->Submit();
 
@@ -1514,7 +1535,21 @@ HRESULT FinalizeTailAndMemTexturesSubmitLocked(
 		return FAILED(rec.FirstFailure.HResult) ? rec.FirstFailure.HResult : E_FAIL;
 	}
 
-	inout_fence_val = tail_fence;
+	// Tail copies are tiny; make sure their GPU writes are done here on the worker so the job only
+	// has to carry the (monotonic) file-queue fence value for the D3D11 GPU-side wait.
+	if (g_tail_fence->GetCompletedValue() < tail_fence) {
+		if (!g_tail_fence_event)
+			g_tail_fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+		if (!g_tail_fence_event || FAILED(g_tail_fence->SetEventOnCompletion(tail_fence, g_tail_fence_event)) ||
+		    WaitForSingleObject(g_tail_fence_event, kDStorageTimeoutMs) != WAIT_OBJECT_0) {
+			g_tail_fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+			for (size_t i = 0; i < tail_d11s.size(); ++i)
+				KeepAliveOnTimeout(tail_d11s[i], tail_d12s[i]);
+			KeepAliveBufferOnTimeout(std::move(g_tail_scratch));
+			return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+		}
+	}
+
 	return S_OK;
 }
 
@@ -1603,6 +1638,7 @@ struct InFlightBatch
 	std::vector<ComPtr<ID3D11Texture2D>> d11s;
 	std::vector<ComPtr<ID3D12Resource>> d12s;
 	UINT64 fence_val = 0;
+	uint64_t bytes = 0;
 	std::chrono::steady_clock::time_point t0;
 };
 
@@ -1765,6 +1801,9 @@ void DrainCompletedInFlight(std::deque<InFlightBatch> &in_flight, std::vector<HA
 void SubmitSubBatchAsync(
 	ID3D12Device *d12dev,
 	std::vector<PreparedTexture> &sub_batch,
+	uint64_t sub_bytes,
+	uint64_t staging_bytes,
+	bool gpu_decomp_active,
 	const std::chrono::steady_clock::time_point &batch_t0,
 	std::deque<InFlightBatch> &in_flight,
 	std::vector<HANDLE> &free_events)
@@ -1772,8 +1811,22 @@ void SubmitSubBatchAsync(
 	if (sub_batch.empty())
 		return;
 
+	const size_t max_in_flight = gpu_decomp_active ? 1u : kMaxInFlightBatches;
+	const uint64_t staging_budget = (staging_bytes > 8ull * 1024ull * 1024ull)
+	                                    ? (staging_bytes - 4ull * 1024ull * 1024ull)
+	                                    : staging_bytes;
+	auto calc_in_flight_bytes = [&]() {
+		uint64_t sum = 0;
+		for (const InFlightBatch &s : in_flight)
+			sum += s.bytes;
+		return sum;
+	};
+
 	DrainCompletedInFlight(in_flight, free_events);
-	while (in_flight.size() >= kMaxInFlightBatches || free_events.empty()) {
+	while (!in_flight.empty() &&
+	       (in_flight.size() >= max_in_flight ||
+	        free_events.empty() ||
+	        calc_in_flight_bytes() + sub_bytes > staging_budget)) {
 		InFlightBatch oldest = std::move(in_flight.front());
 		in_flight.pop_front();
 		RetireInFlightBatch(std::move(oldest), in_flight, free_events);
@@ -1784,6 +1837,7 @@ void SubmitSubBatchAsync(
 	free_events.pop_back();
 	ResetEvent(slot.event);
 	slot.d12dev = d12dev;
+	slot.bytes = sub_bytes;
 	slot.t0 = batch_t0;
 	slot.d11s.reserve(sub_batch.size());
 	slot.d12s.reserve(sub_batch.size());
@@ -1845,6 +1899,8 @@ void ProcessBatch(
 	bool init_ok = false;
 	bool priority_vram_high = false;
 	bool scene_vram_high = false;
+	bool gpu_decomp_active = false;
+	uint64_t staging_bytes = 32ull * 1024ull * 1024ull;
 	ID3D11Device *first_dev = nullptr;
 	for (const AsyncWorkItem &item : batch) {
 		if (item.device) {
@@ -1863,6 +1919,8 @@ void ProcessBatch(
 			init_ok = true;
 			d12dev = g_d12dev;
 			ds_factory = g_ds_factory;
+			staging_bytes = g_staging_buffer_bytes;
+			gpu_decomp_active = g_gpu_decomp_active;
 			priority_vram_high = IsVramHighForPreloadStateLocked(AsyncPreloadTier::PRIORITY_PRELOAD);
 			scene_vram_high = IsVramHighForPreloadStateLocked(AsyncPreloadTier::SCENE_PRELOAD);
 		}
@@ -1901,7 +1959,8 @@ void ProcessBatch(
 
 		if ((item.tier == AsyncPreloadTier::PRIORITY_PRELOAD && priority_vram_high) ||
 		    (item.tier == AsyncPreloadTier::SCENE_PRELOAD && scene_vram_high)) {
-			FinishJobFromError(item.job, E_NOTIMPL);
+			item.job->hr = E_PENDING;
+			item.job->state.store(AsyncJobState::DEFERRED, std::memory_order_release);
 			continue;
 		}
 
@@ -1944,6 +2003,7 @@ void ProcessBatch(
 	std::vector<PreparedTexture> sub_batch;
 	size_t req_count = 0;
 	uint64_t batch_bytes = 0;
+	const uint64_t max_submit_bytes = (std::max)(8ull * 1024ull * 1024ull, staging_bytes / 2ull);
 	auto sub_t0 = t0;
 
 	for (PreparedTexture &pt : prepared) {
@@ -1951,7 +2011,7 @@ void ProcessBatch(
 		const uint64_t pt_bytes = pt.resident_bytes;
 		if (pt_reqs > kMaxRequestsPerSubmit) {
 			if (!sub_batch.empty()) {
-				SubmitSubBatchAsync(d12dev.Get(), sub_batch, sub_t0, in_flight, free_events);
+				SubmitSubBatchAsync(d12dev.Get(), sub_batch, batch_bytes, staging_bytes, gpu_decomp_active, sub_t0, in_flight, free_events);
 				sub_batch.clear();
 				req_count = 0;
 				batch_bytes = 0;
@@ -1960,8 +2020,8 @@ void ProcessBatch(
 			FinishJobFromError(pt.item.job, E_NOTIMPL);
 			continue;
 		}
-		if (!sub_batch.empty() && (req_count + pt_reqs > kMaxRequestsPerSubmit || batch_bytes + pt_bytes > kMaxBytesPerSubmit)) {
-			SubmitSubBatchAsync(d12dev.Get(), sub_batch, sub_t0, in_flight, free_events);
+		if (!sub_batch.empty() && (req_count + pt_reqs > kMaxRequestsPerSubmit || batch_bytes + pt_bytes > max_submit_bytes)) {
+			SubmitSubBatchAsync(d12dev.Get(), sub_batch, batch_bytes, staging_bytes, gpu_decomp_active, sub_t0, in_flight, free_events);
 			sub_batch.clear();
 			req_count = 0;
 			batch_bytes = 0;
@@ -1973,7 +2033,7 @@ void ProcessBatch(
 	}
 
 	if (!sub_batch.empty())
-		SubmitSubBatchAsync(d12dev.Get(), sub_batch, sub_t0, in_flight, free_events);
+		SubmitSubBatchAsync(d12dev.Get(), sub_batch, batch_bytes, staging_bytes, gpu_decomp_active, sub_t0, in_flight, free_events);
 }
 
 bool PopFromQueue(std::deque<AsyncWorkItem> &q, std::vector<AsyncWorkItem> &batch, bool &only_preload_so_far)
@@ -2494,6 +2554,12 @@ void Shutdown()
 		CloseHandle(g_sync_event);
 		g_sync_event = nullptr;
 	}
+	if (g_tail_fence_event) {
+		CloseHandle(g_tail_fence_event);
+		g_tail_fence_event = nullptr;
+	}
+	g_tail_fence.Reset();
+	g_tail_fence_value = 0;
 	g_shared_fence11.Reset();
 	g_shared_fence.Reset();
 	g_ds_mem_queue.Reset();
@@ -2505,6 +2571,8 @@ void Shutdown()
 	g_fence_value = 0;
 	g_is_uma = true;
 	g_detected_vram_budget = 0;
+	g_staging_buffer_bytes = 32ull * 1024ull * 1024ull;
+	g_gpu_decomp_active = false;
 	g_init_failed.store(false, std::memory_order_release);
 	g_initialized.store(false, std::memory_order_release);
 }

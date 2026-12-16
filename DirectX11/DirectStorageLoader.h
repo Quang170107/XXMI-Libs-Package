@@ -19,6 +19,7 @@ enum class AsyncJobState : int
 	READY = 2,
 	FALLBACK_SYNC = 3,
 	FAILED = 4,
+	DEFERRED = 5,
 };
 
 enum class AsyncPreloadTier : uint8_t
@@ -36,7 +37,7 @@ struct DirectStorageConfig
 	bool gdds_only = false;
 	uint32_t max_texture_size = 0;          // 0 = full res; >0 skips top mip(s) larger than this when mipmapped
 	uint32_t staging_buffer_mb = 0;         // 0 = auto (32 MB UMA / <=8GB, 64 MB dGPU >8GB)
-	int gpu_decompression = -1;             // -1 = auto (enabled), 0 = CPU only, 1 = force GPU
+	int gpu_decompression = -1;             // -1 = auto (GPU on dGPU, CPU on UMA), 0 = CPU only, 1 = force GPU
 	uint32_t cpu_decompression_threads = 0; // 0 = auto
 	uint32_t submit_threads = 0;            // 0 = auto (2)
 	uint32_t vram_soft_cap_mb = 0;          // 0 = auto from adapter budget & UMA status

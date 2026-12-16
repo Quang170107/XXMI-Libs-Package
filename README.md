@@ -54,7 +54,7 @@ gdds_only = false
 max_texture_size = 0
 ; 0 = auto (32 MB UMA / <=8 GB VRAM, 64 MB dGPU >8 GB)
 staging_buffer_mb = 0
-; -1 = auto (enabled), 0 = CPU only, 1 = force GPU decompression
+; -1 = auto (GPU on dGPU, CPU on UMA iGPU), 0 = CPU only, 1 = force GPU decompression
 gpu_decompression = -1
 ; 0 = auto
 cpu_decompression_threads = 0

@@ -7475,8 +7475,8 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 						{
 							std::lock_guard<std::mutex> lock(g_async_cr_mutex);
 							async_job.reset();
+							this->substantiated = true;
 						}
-						this->substantiated = true;
 						return;
 					}
 				} else {
@@ -7492,13 +7492,18 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 					async_job.reset();
 				}
 				ds_fallback_sync = true;
+			} else if (st == DirectStorageLoader::AsyncJobState::DEFERRED) {
+				{
+					std::lock_guard<std::mutex> lock(g_async_cr_mutex);
+					async_job.reset();
+				}
 			} else {
 				LogOverlayW(LOG_WARNING, L"Failed to load custom texture resource %ls: 0x%x\n", filename.c_str(), job->hr);
 				{
 					std::lock_guard<std::mutex> lock(g_async_cr_mutex);
 					async_job.reset();
+					substantiated = true;
 				}
-				substantiated = true;
 				return;
 			}
 		}
