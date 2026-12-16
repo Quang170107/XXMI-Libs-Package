@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace DirectStorageLoader
 {
@@ -61,6 +62,19 @@ struct DirectStorageStats
 	uint64_t total_load_us = 0;
 };
 
+struct CpuDecodedTexture
+{
+	D3D11_TEXTURE2D_DESC desc = {};
+	std::vector<uint8_t> data;
+	UINT mip_count = 0;
+	size_t mip_offsets[16] = {};
+	UINT mip_row_pitches[16] = {};
+	UINT mip_slice_pitches[16] = {};
+	uint64_t pending_tracked_bytes = 0;
+
+	~CpuDecodedTexture();
+};
+
 struct AsyncTextureJob
 {
 	std::atomic<AsyncJobState> state{AsyncJobState::PENDING};
@@ -70,11 +84,14 @@ struct AsyncTextureJob
 	UINT64 byte_size = 0;
 	UINT created_bind_flags = 0;
 	Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+	std::unique_ptr<CpuDecodedTexture> cpu_tex;
 
 	ID3D11Resource *TakeResource()
 	{
 		return resource.Detach();
 	}
+
+	ID3D11Resource *MaterializeOrTakeResource(ID3D11Device *device);
 };
 
 void SetConfig(const DirectStorageConfig &cfg);

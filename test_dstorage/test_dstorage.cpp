@@ -111,6 +111,58 @@ static bool ReadTextureMip(
 	return true;
 }
 
+static bool CompareTexturesCrossDevice(
+	ID3D11Device *dev1,
+	ID3D11DeviceContext *ctx1,
+	ID3D11Resource *res1,
+	ID3D11Device *dev2,
+	ID3D11DeviceContext *ctx2,
+	ID3D11Resource *res2,
+	const char *label)
+{
+	ComPtr<ID3D11Texture2D> tex1, tex2;
+	res1->QueryInterface(IID_PPV_ARGS(&tex1));
+	res2->QueryInterface(IID_PPV_ARGS(&tex2));
+	if (!tex1 || !tex2) {
+		std::printf("FAIL (%s): QueryInterface ID3D11Texture2D failed\n", label);
+		return false;
+	}
+
+	D3D11_TEXTURE2D_DESC d1 = {}, d2 = {};
+	tex1->GetDesc(&d1);
+	tex2->GetDesc(&d2);
+
+	if (d1.Width != d2.Width || d1.Height != d2.Height ||
+	    d1.MipLevels != d2.MipLevels || d1.Format != d2.Format) {
+		std::printf("FAIL (%s): Descriptor mismatch! a=(%ux%u m=%u fmt=%u) b=(%ux%u m=%u fmt=%u)\n",
+		            label,
+		            d1.Width, d1.Height, d1.MipLevels, static_cast<unsigned>(d1.Format),
+		            d2.Width, d2.Height, d2.MipLevels, static_cast<unsigned>(d2.Format));
+		return false;
+	}
+
+	for (UINT m = 0; m < d1.MipLevels; ++m) {
+		std::vector<uint8_t> b1, b2;
+		uint32_t rb1 = 0, nr1 = 0, rb2 = 0, nr2 = 0;
+		if (!ReadTextureMip(dev1, ctx1, tex1.Get(), m, b1, rb1, nr1) ||
+		    !ReadTextureMip(dev2, ctx2, tex2.Get(), m, b2, rb2, nr2)) {
+			std::printf("FAIL (%s): Staging readback failed on mip %u\n", label, m);
+			return false;
+		}
+		if (b1 != b2) {
+			size_t first_diff = 0;
+			while (first_diff < b1.size() && first_diff < b2.size() && b1[first_diff] == b2[first_diff])
+				++first_diff;
+			std::printf("FAIL (%s): Mip %u byte mismatch at offset %zu / %zu (a=0x%02X b=0x%02X)\n",
+			            label, m, first_diff, b1.size(),
+			            first_diff < b1.size() ? b1[first_diff] : 0,
+			            first_diff < b2.size() ? b2[first_diff] : 0);
+			return false;
+		}
+	}
+	return true;
+}
+
 static bool CompareResourceVsDirectXTK(
 	ID3D11Device *dev,
 	ID3D11DeviceContext *ctx,
@@ -118,45 +170,7 @@ static bool CompareResourceVsDirectXTK(
 	ID3D11Resource *res_tk,
 	const char *label)
 {
-	ComPtr<ID3D11Texture2D> tex_tk, tex_ds;
-	res_tk->QueryInterface(IID_PPV_ARGS(&tex_tk));
-	res_ds->QueryInterface(IID_PPV_ARGS(&tex_ds));
-	if (!tex_tk || !tex_ds) {
-		std::printf("FAIL (%s): QueryInterface ID3D11Texture2D failed\n", label);
-		return false;
-	}
-
-	D3D11_TEXTURE2D_DESC d_tk = {}, d_ds = {};
-	tex_tk->GetDesc(&d_tk);
-	tex_ds->GetDesc(&d_ds);
-
-	if (d_tk.Width != d_ds.Width || d_tk.Height != d_ds.Height ||
-	    d_tk.MipLevels != d_ds.MipLevels || d_tk.Format != d_ds.Format) {
-		std::printf("FAIL (%s): Descriptor mismatch! tk=(%ux%u m=%u fmt=%u) ds=(%ux%u m=%u fmt=%u)\n",
-		            label,
-		            d_tk.Width, d_tk.Height, d_tk.MipLevels, static_cast<unsigned>(d_tk.Format),
-		            d_ds.Width, d_ds.Height, d_ds.MipLevels, static_cast<unsigned>(d_ds.Format));
-		return false;
-	}
-
-	for (UINT m = 0; m < d_tk.MipLevels; ++m) {
-		std::vector<uint8_t> b_tk, b_ds;
-		uint32_t rb1 = 0, nr1 = 0, rb2 = 0, nr2 = 0;
-		if (!ReadTextureMip(dev, ctx, tex_tk.Get(), m, b_tk, rb1, nr1) ||
-		    !ReadTextureMip(dev, ctx, tex_ds.Get(), m, b_ds, rb2, nr2)) {
-			std::printf("FAIL (%s): Staging readback failed on mip %u\n", label, m);
-			return false;
-		}
-		if (b_tk != b_ds) {
-			size_t first_diff = 0;
-			while (first_diff < b_tk.size() && b_tk[first_diff] == b_ds[first_diff])
-				++first_diff;
-			std::printf("FAIL (%s): Mip %u byte mismatch at offset %zu / %zu (tk=0x%02X ds=0x%02X)\n",
-			            label, m, first_diff, b_tk.size(), b_tk[first_diff], b_ds[first_diff]);
-			return false;
-		}
-	}
-	return true;
+	return CompareTexturesCrossDevice(dev, ctx, res_ds, dev, ctx, res_tk, label);
 }
 
 static bool CompareTextures(ID3D11Device *dev, ID3D11DeviceContext *ctx, const wchar_t *dds_path, bool require_ds = false)
@@ -518,7 +532,7 @@ static bool TestPipelinedStress(ID3D11Device *dev, int total_jobs, int unique_co
 			return false;
 		}
 		ComPtr<ID3D11Resource> res;
-		res.Attach(jobs[i]->TakeResource());
+		res.Attach(jobs[i]->MaterializeOrTakeResource(dev));
 		DirectStorageLoader::WaitFenceOnImmediateContext(dev, jobs[i]->fence_value);
 	}
 
@@ -579,7 +593,7 @@ static bool TestAsyncBatch(ID3D11Device *dev, ID3D11DeviceContext *ctx, int coun
 			return false;
 		}
 		ComPtr<ID3D11Resource> res_ds;
-		res_ds.Attach(jobs[i]->TakeResource());
+		res_ds.Attach(jobs[i]->MaterializeOrTakeResource(dev));
 		DirectStorageLoader::WaitFenceOnImmediateContext(dev, jobs[i]->fence_value);
 
 		ComPtr<ID3D11Resource> res_tk;
@@ -695,6 +709,193 @@ static bool WriteSyntheticDds(
 	return true;
 }
 
+static bool LoadSingleAsyncTexture(
+	ID3D11Device *dev,
+	const wchar_t *path,
+	int cpu_direct,
+	int gpu_decomp,
+	uint32_t max_tex_size,
+	ComPtr<ID3D11Resource> &out_res,
+	double &out_worker_ms,
+	double &out_materialize_ms,
+	bool expect_deferred_cpu = false)
+{
+	DirectStorageLoader::Shutdown();
+	auto cfg = DirectStorageLoader::GetConfig();
+	cfg.enabled = true;
+	cfg.async_loading = true;
+	cfg.gdds_only = true;
+	cfg.cpu_direct_upload = cpu_direct;
+	cfg.gpu_decompression = gpu_decomp;
+	cfg.cpu_decompression_threads = 8;
+	cfg.max_texture_size = max_tex_size;
+	cfg.staging_buffer_mb = 64;
+	DirectStorageLoader::SetConfig(cfg);
+	DirectStorageLoader::WarmupAsync(dev);
+	Sleep(20);
+
+	const auto t0 = std::chrono::high_resolution_clock::now();
+	auto job = DirectStorageLoader::EnqueueAsync(
+		dev, path, D3D11_BIND_SHADER_RESOURCE, 0, 0,
+		DirectStorageLoader::AsyncPreloadTier::ON_DEMAND);
+
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+	for (;;) {
+		const auto st = job->state.load(std::memory_order_acquire);
+		if (st != DirectStorageLoader::AsyncJobState::PENDING &&
+		    st != DirectStorageLoader::AsyncJobState::LOADING)
+			break;
+		if (std::chrono::steady_clock::now() > deadline) {
+			std::printf("FAIL: LoadSingleAsyncTexture timed out\n");
+			return false;
+		}
+		Sleep(1);
+	}
+	const auto t_ready = std::chrono::high_resolution_clock::now();
+	out_worker_ms = std::chrono::duration<double, std::milli>(t_ready - t0).count();
+
+	if (job->state.load(std::memory_order_acquire) != DirectStorageLoader::AsyncJobState::READY) {
+		std::printf("FAIL: Async job failed state=%d hr=0x%08X\n",
+		            static_cast<int>(job->state.load()), static_cast<unsigned>(job->hr));
+		return false;
+	}
+	if (expect_deferred_cpu && (!job->cpu_tex || job->resource)) {
+		std::printf("FAIL: Expected deferred CpuDecodedTexture on single-threaded D3D11 device\n");
+		return false;
+	}
+
+	const auto t_mat0 = std::chrono::high_resolution_clock::now();
+	out_res.Attach(job->MaterializeOrTakeResource(dev));
+	DirectStorageLoader::WaitFenceOnImmediateContext(dev, job->fence_value);
+	out_materialize_ms = std::chrono::duration<double, std::milli>(
+		std::chrono::high_resolution_clock::now() - t_mat0).count();
+
+	if (!out_res || job->cpu_tex) {
+		std::printf("FAIL: MaterializeOrTakeResource failed (hr=0x%08X)\n", static_cast<unsigned>(job->hr));
+		return false;
+	}
+	return true;
+}
+
+static bool TestSingleThreadedCpuDirect(const wchar_t *gdds_path, const wchar_t *ref_dds_path)
+{
+	std::printf("\n--- Testing Single-Threaded D3D11 CPU-Direct (render-thread CreateTexture2D) ---\n");
+	ComPtr<ID3D11Device> st_dev;
+	ComPtr<ID3D11DeviceContext> st_ctx;
+	D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_1;
+	const D3D_FEATURE_LEVEL fls[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+	HRESULT hr = D3D11CreateDevice(
+		nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+		D3D11_CREATE_DEVICE_SINGLETHREADED,
+		fls, 2, D3D11_SDK_VERSION, &st_dev, &fl, &st_ctx);
+	if (FAILED(hr)) {
+		std::printf("FAIL: D3D11CreateDevice(SINGLETHREADED) failed: 0x%08X\n", static_cast<unsigned>(hr));
+		return false;
+	}
+
+	ComPtr<ID3D11Resource> res_tk;
+	if (FAILED(DirectX::CreateDDSTextureFromFileEx(
+			st_dev.Get(), ref_dds_path, 0, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0,
+			DirectX::DDS_LOADER_DEFAULT, &res_tk, nullptr, nullptr))) {
+		std::printf("FAIL: DirectXTK reference load failed\n");
+		return false;
+	}
+
+	ComPtr<ID3D11Resource> res_full;
+	double w_ms = 0.0, m_ms = 0.0;
+	if (!LoadSingleAsyncTexture(st_dev.Get(), gdds_path, 1, 0, 0, res_full, w_ms, m_ms, true))
+		return false;
+	if (!CompareResourceVsDirectXTK(st_dev.Get(), st_ctx.Get(), res_full.Get(), res_tk.Get(), "ST_CPU_Direct_Full"))
+		return false;
+	std::printf("PASS: ST CPU-Direct full-res (worker=%.2f ms, mainThread=%.2f ms) 100%% byte-identical!\n", w_ms, m_ms);
+
+	ComPtr<ID3D11Resource> res_skip;
+	if (!LoadSingleAsyncTexture(st_dev.Get(), gdds_path, 1, 0, 128, res_skip, w_ms, m_ms, true))
+		return false;
+	ComPtr<ID3D11Texture2D> t_tk, t_skip;
+	res_tk.As(&t_tk);
+	res_skip.As(&t_skip);
+	D3D11_TEXTURE2D_DESC d_tk = {}, d_skip = {};
+	t_tk->GetDesc(&d_tk);
+	t_skip->GetDesc(&d_skip);
+	if (d_skip.Width != d_tk.Width / 2 || d_skip.Height != d_tk.Height / 2 || d_skip.MipLevels != d_tk.MipLevels - 1) {
+		std::printf("FAIL: ST CPU-Direct maxTex=128 descriptor mismatch\n");
+		return false;
+	}
+	for (UINT m = 0; m < d_skip.MipLevels; ++m) {
+		std::vector<uint8_t> b_tk, b_skip;
+		uint32_t rb1 = 0, nr1 = 0, rb2 = 0, nr2 = 0;
+		if (!ReadTextureMip(st_dev.Get(), st_ctx.Get(), t_tk.Get(), m + 1, b_tk, rb1, nr1) ||
+		    !ReadTextureMip(st_dev.Get(), st_ctx.Get(), t_skip.Get(), m, b_skip, rb2, nr2) ||
+		    b_tk != b_skip) {
+			std::printf("FAIL: ST CPU-Direct maxTex=128 mip %u mismatch\n", m);
+			return false;
+		}
+	}
+	std::printf("PASS: ST CPU-Direct maxTex=128 (worker=%.2f ms, mainThread=%.2f ms) 100%% byte-identical!\n", w_ms, m_ms);
+
+	auto cfg = DirectStorageLoader::GetConfig();
+	cfg.cpu_direct_upload = -1;
+	cfg.gpu_decompression = -1;
+	cfg.max_texture_size = 0;
+	cfg.gdds_only = false;
+	DirectStorageLoader::SetConfig(cfg);
+	DirectStorageLoader::Shutdown();
+	return true;
+}
+
+static bool VerifyGddsFile(ID3D11Device *dev, ID3D11DeviceContext *ctx, const wchar_t *gdds_path)
+{
+	std::printf("\n=== Verifying Real .gdds Mip Parity Across All Paths: %ls ===\n", gdds_path);
+
+	ComPtr<ID3D11Device> st_dev;
+	ComPtr<ID3D11DeviceContext> st_ctx;
+	D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_1;
+	const D3D_FEATURE_LEVEL fls[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+	HRESULT hr = D3D11CreateDevice(
+		nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+		D3D11_CREATE_DEVICE_SINGLETHREADED,
+		fls, 2, D3D11_SDK_VERSION, &st_dev, &fl, &st_ctx);
+	if (FAILED(hr)) {
+		std::printf("FAIL: D3D11CreateDevice(SINGLETHREADED) failed: 0x%08X\n", static_cast<unsigned>(hr));
+		return false;
+	}
+
+	bool ok = true;
+	const uint32_t caps[] = {0u, 2048u};
+	for (uint32_t max_tex : caps) {
+		ComPtr<ID3D11Resource> res_mt, res_st, res_d3d12;
+		double w_mt = 0, m_mt = 0, w_st = 0, m_st = 0, w_12 = 0, m_12 = 0;
+
+		if (!LoadSingleAsyncTexture(dev, gdds_path, 1, 0, max_tex, res_mt, w_mt, m_mt, false) ||
+		    !LoadSingleAsyncTexture(st_dev.Get(), gdds_path, 1, 0, max_tex, res_st, w_st, m_st, true) ||
+		    !LoadSingleAsyncTexture(dev, gdds_path, 0, 0, max_tex, res_d3d12, w_12, m_12, false)) {
+			ok = false;
+			break;
+		}
+
+		ComPtr<ID3D11Texture2D> t_mt;
+		res_mt.As(&t_mt);
+		D3D11_TEXTURE2D_DESC d = {};
+		t_mt->GetDesc(&d);
+
+		char lbl1[64], lbl2[64];
+		std::snprintf(lbl1, sizeof(lbl1), "maxTex=%u MT_vs_ST", max_tex);
+		std::snprintf(lbl2, sizeof(lbl2), "maxTex=%u MT_vs_D3D12", max_tex);
+		if (!CompareTexturesCrossDevice(dev, ctx, res_mt.Get(), st_dev.Get(), st_ctx.Get(), res_st.Get(), lbl1) ||
+		    !CompareTexturesCrossDevice(dev, ctx, res_mt.Get(), dev, ctx, res_d3d12.Get(), lbl2)) {
+			ok = false;
+			break;
+		}
+
+		std::printf("PASS maxTex=%4u (%ux%u, %u mips): 100%% byte-identical across MT CPU-Direct (%.2fms), ST CPU-Direct (worker=%.2fms, mainThread=%.2fms), D3D12 (%.2fms)\n",
+		            max_tex, d.Width, d.Height, d.MipLevels, w_mt + m_mt, w_st, m_st, w_12 + m_12);
+	}
+
+	DirectStorageLoader::Shutdown();
+	return ok;
+}
+
 static bool RunSelfTest(ID3D11Device *dev, ID3D11DeviceContext *ctx)
 {
 	std::printf("=== Running Self-Contained DirectStorage GPU Test Suite ===\n");
@@ -801,14 +1002,23 @@ static bool RunSelfTest(ID3D11Device *dev, ID3D11DeviceContext *ctx)
 		cfg.cpu_direct_upload = 0;
 		cfg.gpu_decompression = 1;
 		DirectStorageLoader::SetConfig(cfg);
-		const bool d3d12_ok = TestShadowGddsAutoResolution(dev, ctx, p_shadow_dds.c_str(), p_shadow_gdds.c_str());
+		const bool d3d12_gpu_ok = TestShadowGddsAutoResolution(dev, ctx, p_shadow_dds.c_str(), p_shadow_gdds.c_str());
+
+		DirectStorageLoader::Shutdown();
+		cfg.cpu_direct_upload = 0;
+		cfg.gpu_decompression = 0;
+		DirectStorageLoader::SetConfig(cfg);
+		const bool d3d12_cpu_skip_ok = TestMaxTextureSizeSkip(dev, ctx, p_shadow_gdds.c_str(), p_shadow_dds.c_str());
+
 		cfg.cpu_direct_upload = -1;
 		cfg.gpu_decompression = -1;
 		DirectStorageLoader::SetConfig(cfg);
 		DirectStorageLoader::Shutdown();
-		ok = ok && d3d12_ok;
-		std::printf("%s: D3D12 DirectStorage path regression check!\n", d3d12_ok ? "PASS" : "FAIL");
+		ok = ok && d3d12_gpu_ok && d3d12_cpu_skip_ok;
+		std::printf("%s: D3D12 DirectStorage path regression & mip-skip check!\n", (d3d12_gpu_ok && d3d12_cpu_skip_ok) ? "PASS" : "FAIL");
 	}
+
+	ok = ok && TestSingleThreadedCpuDirect(p_shadow_gdds.c_str(), p_shadow_dds.c_str());
 
 	const auto stats = DirectStorageLoader::GetStats();
 	std::printf("\nFinal Stats: loaded=%llu gdds=%llu dds=%llu shadowHits=%llu fallbacks=%llu failures=%llu batches=%llu\n",
@@ -883,7 +1093,7 @@ static bool RunBenchCase(
 	for (const auto &j : jobs) {
 		if (j->state.load(std::memory_order_acquire) == DirectStorageLoader::AsyncJobState::READY) {
 			ComPtr<ID3D11Resource> res;
-			res.Attach(j->TakeResource());
+			res.Attach(j->MaterializeOrTakeResource(dev));
 			DirectStorageLoader::WaitFenceOnImmediateContext(dev, j->fence_value);
 			total_bytes += j->byte_size;
 			++ok_cnt;
@@ -968,6 +1178,8 @@ int wmain(int argc, wchar_t **argv)
 	bool ok = true;
 	if (argc >= 3 && !_wcsicmp(argv[1], L"--bench")) {
 		ok = RunBenchmark(dev.Get(), argv[2]);
+	} else if (argc >= 3 && !_wcsicmp(argv[1], L"--verify-gdds")) {
+		ok = VerifyGddsFile(dev.Get(), ctx.Get(), argv[2]);
 	} else if (argc < 2 || !_wcsicmp(argv[1], L"--self-test")) {
 		ok = RunSelfTest(dev.Get(), ctx.Get());
 	} else {
