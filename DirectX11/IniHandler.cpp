@@ -13,6 +13,7 @@
 
 #include "log.h"
 #include "Globals.h"
+#include "DirectStorageLoader.h"
 #include "Override.h"
 #include "BindHazards.h"
 #include "Hunting.h"
@@ -78,6 +79,7 @@ static Section RegularSections[] = {
 	{L"Input", false},
 	{L"Device", false},
 	{L"Rendering", false},
+	{L"DirectStorage", false},
 	{L"Loader", false},
 	{L"Profile", false},
 	{L"Stereo", false},
@@ -5023,6 +5025,25 @@ void LoadConfigFile()
 	if (GetIniString(L"System", L"additional_foreground_window", nullptr, setting, MAX_PATH))
 		G->additionalForegroundWindowTitle = setting;
 
+	// [DirectStorage]
+	{
+		LogInfo("[DirectStorage]\n");
+		DirectStorageLoader::DirectStorageConfig ds_cfg;
+		ds_cfg.enabled = GetIniBool(L"DirectStorage", L"enabled", true, NULL);
+		ds_cfg.async_loading = GetIniBool(L"DirectStorage", L"async_loading", true, NULL);
+		ds_cfg.prefer_shadow_gdds = GetIniBool(L"DirectStorage", L"prefer_shadow_gdds", true, NULL);
+		ds_cfg.staging_buffer_mb = static_cast<uint32_t>((std::max)(0, GetIniInt(L"DirectStorage", L"staging_buffer_mb", 0, NULL)));
+		ds_cfg.gpu_decompression = GetIniInt(L"DirectStorage", L"gpu_decompression", -1, NULL);
+		ds_cfg.cpu_decompression_threads = static_cast<uint32_t>((std::max)(0, GetIniInt(L"DirectStorage", L"cpu_decompression_threads", 0, NULL)));
+		ds_cfg.submit_threads = static_cast<uint32_t>((std::max)(0, GetIniInt(L"DirectStorage", L"submit_threads", 0, NULL)));
+		ds_cfg.vram_soft_cap_mb = static_cast<uint32_t>((std::max)(0, GetIniInt(L"DirectStorage", L"vram_soft_cap_mb", 0, NULL)));
+		ds_cfg.eviction_vram_pct = static_cast<uint32_t>((std::max)(0, GetIniInt(L"DirectStorage", L"eviction_vram_pct", 78, NULL)));
+		ds_cfg.critical_vram_pct = static_cast<uint32_t>((std::max)(0, GetIniInt(L"DirectStorage", L"critical_vram_pct", 88, NULL)));
+		ds_cfg.scene_idle_seconds = static_cast<uint32_t>((std::max)(0, GetIniInt(L"DirectStorage", L"scene_idle_seconds", 120, NULL)));
+		ds_cfg.priority_idle_seconds = static_cast<uint32_t>((std::max)(0, GetIniInt(L"DirectStorage", L"priority_idle_seconds", 600, NULL)));
+		DirectStorageLoader::SetConfig(ds_cfg);
+	}
+
 	// [Hunting]
 	ParseHuntingSection();
 
@@ -5395,6 +5416,8 @@ void ReloadConfig(HackerDevice *device)
 
 		// Reset unknown variables map, so LoadConfigFile() could detect them from scratch.
 		ResetUnknownSettingsCache();
+
+		DirectStorageLoader::LogStatsSummary();
 
 		// Parse d3dx.ini and all includes.
 		LoadConfigFile();

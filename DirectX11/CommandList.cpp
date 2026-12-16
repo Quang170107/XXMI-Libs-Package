@@ -7,6 +7,7 @@
 
 #include <DDSTextureLoader.h>
 #include <algorithm>
+#include <bitset>
 #include <cfloat>
 #include <charconv>
 #include <cmath>
@@ -6897,8 +6898,9 @@ CustomResource::CustomResource() :
 	is_null(true),
 	substantiated(false),
 	ds_resident_bytes(0),
-	ds_last_used_frame(0),
+	ds_last_used_us(0),
 	ds_is_priority_asset(false),
+	ds_fallback_sync(false),
 	bind_flags((D3D11_BIND_FLAG)0),
 	misc_flags((D3D11_RESOURCE_MISC_FLAG)0),
 	stride(0),
@@ -6976,13 +6978,18 @@ static bool IsDirectStoragePreloadableResource(const CustomResource* cr)
 	return IsDirectStorageEligibleExtension(cr->filename);
 }
 
-static std::wstring ExtractCharacterGroupKey(const std::wstring& resource_name)
+static std::wstring ExtractGroupKey(const std::wstring& resource_name, const std::wstring& filename)
 {
 	std::wstring lower = ToLowerAscii(resource_name);
 	const size_t tex_pos = lower.find(L"_tex_");
-	if (tex_pos == std::wstring::npos || tex_pos == 0)
-		return L"";
-	return lower.substr(0, tex_pos);
+	if (tex_pos != std::wstring::npos && tex_pos > 0)
+		return L"tex:" + lower.substr(0, tex_pos);
+	if (!filename.empty()) {
+		const size_t slash = filename.find_last_of(L"\\/");
+		if (slash != std::wstring::npos && slash > 0)
+			return L"dir:" + ToLowerAscii(filename.substr(0, slash));
+	}
+	return L"";
 }
 
 static void CollectCopyOpsFromCommandList(
@@ -7079,9 +7086,16 @@ void RebuildDirectStoragePreloadIndex()
 		CustomResource* cr = &kv.second;
 		if (!IsDirectStoragePreloadableResource(cr))
 			continue;
-		std::wstring key = ExtractCharacterGroupKey(kv.first);
+		std::wstring key = ExtractGroupKey(kv.first, cr->filename);
 		if (!key.empty())
 			new_group_map[std::move(key)].push_back(cr);
+	}
+
+	for (auto it = new_group_map.begin(); it != new_group_map.end(); ) {
+		if (it->first.rfind(L"dir:", 0) == 0 && it->second.size() > 24)
+			it = new_group_map.erase(it);
+		else
+			++it;
 	}
 
 	const size_t hash_cnt = new_hash_map.size();
@@ -7091,26 +7105,22 @@ void RebuildDirectStoragePreloadIndex()
 		g_preload_hash_map = std::move(new_hash_map);
 		g_character_group_map = std::move(new_group_map);
 	}
-	LogInfo("DirectStorage preload index rebuilt: %zu TextureOverride hashes, %zu character groups\n", hash_cnt, grp_cnt);
+	LogInfo("DirectStorage preload index rebuilt: %zu TextureOverride hashes, %zu character/mod groups\n", hash_cnt, grp_cnt);
 }
 
 static void PrefetchSiblingCharacterGroup(ID3D11Device* orig_device, CustomResource* anchor)
 {
 	if (!orig_device || !anchor)
 		return;
-	const std::wstring group_key = ExtractCharacterGroupKey(anchor->name);
+	const std::wstring group_key = ExtractGroupKey(anchor->name, anchor->filename);
 	if (group_key.empty())
 		return;
 
-	std::vector<CustomResource*> siblings;
-	{
-		std::shared_lock<std::shared_mutex> lock(g_preload_lock);
-		auto it = g_character_group_map.find(group_key);
-		if (it == g_character_group_map.end())
-			return;
-		siblings = it->second;
-	}
-	for (CustomResource* sib : siblings) {
+	std::shared_lock<std::shared_mutex> lock(g_preload_lock);
+	auto it = g_character_group_map.find(group_key);
+	if (it == g_character_group_map.end())
+		return;
+	for (CustomResource* sib : it->second) {
 		if (sib && sib != anchor)
 			sib->StartPrefetchAsync(orig_device, D3D11_BIND_SHADER_RESOURCE);
 	}
@@ -7121,26 +7131,23 @@ void PreloadCustomResourcesForHash(ID3D11Device* orig_device, uint32_t hash)
 	if (!orig_device)
 		return;
 
-	std::vector<CustomResource*> targets;
-	{
-		std::shared_lock<std::shared_mutex> lock(g_preload_lock);
-		auto it = g_preload_hash_map.find(hash);
-		if (it == g_preload_hash_map.end())
-			return;
-		targets = it->second;
+	std::shared_lock<std::shared_mutex> lock(g_preload_lock);
+	auto it = g_preload_hash_map.find(hash);
+	if (it == g_preload_hash_map.end())
+		return;
 
-		const size_t base_count = targets.size();
-		for (size_t i = 0; i < base_count; ++i) {
-			const std::wstring group_key = ExtractCharacterGroupKey(targets[i]->name);
-			if (group_key.empty())
-				continue;
-			auto git = g_character_group_map.find(group_key);
-			if (git == g_character_group_map.end())
-				continue;
-			for (CustomResource* sib : git->second) {
-				if (std::find(targets.begin(), targets.end(), sib) == targets.end())
-					targets.push_back(sib);
-			}
+	std::vector<CustomResource*> targets = it->second;
+	const size_t base_count = targets.size();
+	for (size_t i = 0; i < base_count; ++i) {
+		const std::wstring group_key = ExtractGroupKey(targets[i]->name, targets[i]->filename);
+		if (group_key.empty())
+			continue;
+		auto git = g_character_group_map.find(group_key);
+		if (git == g_character_group_map.end())
+			continue;
+		for (CustomResource* sib : git->second) {
+			if (std::find(targets.begin(), targets.end(), sib) == targets.end())
+				targets.push_back(sib);
 		}
 	}
 
@@ -7176,20 +7183,28 @@ void TickDirectStorageMemoryBudget(ID3D11Device* orig_device, unsigned current_f
 	if (!orig_device || (current_frame % 300u) != 0)
 		return;
 
-	constexpr uint64_t kUmaSoftCapBytes = 1024ull * 1024ull * 1024ull; // 1024 MB soft cap for 16 GB UMA
-	constexpr uint64_t kUmaTargetBytes = 870ull * 1024ull * 1024ull;
-	constexpr unsigned kSceneIdleFrames = 7200u;     // ~2 min @ 60 fps
-	constexpr unsigned kPriorityIdleFrames = 36000u; // ~10 min @ 60 fps
+	const DirectStorageLoader::DirectStorageConfig cfg = DirectStorageLoader::GetConfig();
+	if (!cfg.enabled)
+		return;
+
+	const uint64_t soft_cap_bytes = DirectStorageLoader::GetEffectiveSoftCapBytes();
+	const uint64_t target_cap_bytes = (soft_cap_bytes * 85ull) / 100ull;
+	const uint64_t scene_idle_us = static_cast<uint64_t>(cfg.scene_idle_seconds) * 1'000'000ull;
+	const uint64_t priority_idle_us = static_cast<uint64_t>(cfg.priority_idle_seconds) * 1'000'000ull;
+	const uint32_t evict_pct = (std::clamp)(cfg.eviction_vram_pct, 30u, 95u);
+	const uint32_t crit_pct = (std::clamp)(cfg.critical_vram_pct, evict_pct, 99u);
+	const uint32_t target_pct = (evict_pct > 6u) ? (evict_pct - 6u) : evict_pct;
+	const uint64_t now_us = G->gSystemTickCount;
 
 	uint64_t resident = g_ds_resident_bytes.load(std::memory_order_relaxed);
 	UINT64 vram_usage = 0, vram_budget = 0;
 	const bool have_vram = DirectStorageLoader::QueryLocalVramUsage(&vram_usage, &vram_budget);
 
-	const bool over_soft_cap = resident > kUmaSoftCapBytes;
-	const bool over_vram_78 = have_vram && vram_budget > 0 && vram_usage > (vram_budget * 78ull) / 100ull;
-	const bool critical_vram_88 = have_vram && vram_budget > 0 && vram_usage > (vram_budget * 88ull) / 100ull;
+	const bool over_soft_cap = resident > soft_cap_bytes;
+	const bool over_vram_evict = have_vram && vram_budget > 0 && vram_usage > (vram_budget * evict_pct) / 100ull;
+	const bool critical_vram = have_vram && vram_budget > 0 && vram_usage > (vram_budget * crit_pct) / 100ull;
 
-	if (!over_soft_cap && !over_vram_78)
+	if (!over_soft_cap && !over_vram_evict)
 		return;
 
 	std::vector<CustomResource*> candidates;
@@ -7200,13 +7215,13 @@ void TickDirectStorageMemoryBudget(ID3D11Device* orig_device, unsigned current_f
 		if (cr->IsAsyncLoading())
 			continue;
 
-		const unsigned idle = (current_frame >= cr->ds_last_used_frame)
-		                          ? (current_frame - cr->ds_last_used_frame)
-		                          : 0u;
+		const uint64_t idle_us = (now_us >= cr->ds_last_used_us)
+		                             ? (now_us - cr->ds_last_used_us)
+		                             : 0ull;
 		if (!cr->ds_is_priority_asset) {
-			if (idle >= kSceneIdleFrames)
+			if (idle_us >= scene_idle_us)
 				candidates.push_back(cr);
-		} else if (critical_vram_88 && idle >= kPriorityIdleFrames) {
+		} else if (critical_vram && idle_us >= priority_idle_us) {
 			candidates.push_back(cr);
 		}
 	}
@@ -7217,29 +7232,34 @@ void TickDirectStorageMemoryBudget(ID3D11Device* orig_device, unsigned current_f
 	std::sort(candidates.begin(), candidates.end(), [](const CustomResource* a, const CustomResource* b) {
 		if (a->ds_is_priority_asset != b->ds_is_priority_asset)
 			return !a->ds_is_priority_asset;
-		return a->ds_last_used_frame < b->ds_last_used_frame;
+		return a->ds_last_used_us < b->ds_last_used_us;
 	});
 
 	uint64_t freed = 0;
 	size_t evicted_count = 0;
 	for (CustomResource* cr : candidates) {
-		if (resident <= kUmaTargetBytes && (!over_vram_78 || (vram_usage > freed && (vram_usage - freed) <= (vram_budget * 72ull) / 100ull)))
+		if (resident <= target_cap_bytes && (!over_vram_evict || (vram_usage > freed && (vram_usage - freed) <= (vram_budget * target_pct) / 100ull)))
 			break;
 
-		const uint64_t bytes = cr->ds_resident_bytes;
-		cr->CancelAsyncLoad();
-		if (cr->view) {
-			cr->view->Release();
-			cr->view = nullptr;
+		uint64_t bytes = 0;
+		{
+			std::lock_guard<std::mutex> lock(g_async_cr_mutex);
+			if (cr->async_job || !cr->resource || cr->ds_resident_bytes == 0)
+				continue;
+			bytes = cr->ds_resident_bytes;
+			if (cr->view) {
+				cr->view->Release();
+				cr->view = nullptr;
+			}
+			if (cr->resource) {
+				cr->resource->Release();
+				cr->resource = nullptr;
+			}
+			cr->device = nullptr;
+			cr->is_null = true;
+			cr->substantiated = false;
+			cr->ds_resident_bytes = 0;
 		}
-		if (cr->resource) {
-			cr->resource->Release();
-			cr->resource = nullptr;
-		}
-		cr->device = nullptr;
-		cr->is_null = true;
-		cr->substantiated = false;
-		cr->ds_resident_bytes = 0;
 
 		g_ds_resident_bytes.fetch_sub(bytes, std::memory_order_relaxed);
 		resident = (resident >= bytes) ? (resident - bytes) : 0;
@@ -7248,7 +7268,7 @@ void TickDirectStorageMemoryBudget(ID3D11Device* orig_device, unsigned current_f
 	}
 
 	if (evicted_count > 0) {
-		LogInfo("[DirectStorage] UMA LRU evicted %zu idle texture(s) (%llu MB freed, resident=%llu MB)\n",
+		LogInfo("[DirectStorage] LRU evicted %zu idle texture(s) (%llu MB freed, resident=%llu MB)\n",
 		        evicted_count,
 		        static_cast<unsigned long long>(freed / (1024ull * 1024ull)),
 		        static_cast<unsigned long long>(resident / (1024ull * 1024ull)));
@@ -7381,9 +7401,16 @@ bool CustomResource::IsAsyncLoading() const
 
 void CustomResource::StartPrefetchAsync(ID3D11Device *mOrigDevice1, D3D11_BIND_FLAG extra_bind_flags)
 {
-	if (!mOrigDevice1 || substantiated || resource || view)
+	if (!mOrigDevice1)
+		return;
+	const DirectStorageLoader::DirectStorageConfig cfg = DirectStorageLoader::GetConfig();
+	if (!cfg.enabled || !cfg.async_loading)
 		return;
 	if (!IsDirectStoragePreloadableResource(this))
+		return;
+
+	std::lock_guard<std::mutex> lock(g_async_cr_mutex);
+	if (substantiated || resource || view || ds_fallback_sync || async_job)
 		return;
 
 	const UINT effective_bind = (override_bind_flags != CustomResourceBindFlags::INVALID)
@@ -7395,9 +7422,6 @@ void CustomResource::StartPrefetchAsync(ID3D11Device *mOrigDevice1, D3D11_BIND_F
 	                      ? DirectStorageLoader::AsyncPreloadTier::PRIORITY_PRELOAD
 	                      : DirectStorageLoader::AsyncPreloadTier::SCENE_PRELOAD;
 
-	std::lock_guard<std::mutex> lock(g_async_cr_mutex);
-	if (async_job)
-		return;
 	async_job = DirectStorageLoader::EnqueueAsync(
 		mOrigDevice1,
 		filename.c_str(),
@@ -7425,17 +7449,20 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 				return;
 			}
 			if (st == DirectStorageLoader::AsyncJobState::READY) {
-				if (misc_flags == 0 && this->misc_flags == 0) {
+				const UINT needed_bind = (override_bind_flags != CustomResourceBindFlags::INVALID)
+				                             ? static_cast<UINT>(override_bind_flags)
+				                             : static_cast<UINT>(this->bind_flags | bind_flags);
+				if (misc_flags == 0 && this->misc_flags == 0 && (needed_bind & ~job->created_bind_flags) == 0) {
 					ID3D11Resource *res = job->TakeResource();
 					if (res) {
 						DirectStorageLoader::WaitFenceOnImmediateContext(mOrigDevice1, job->fence_value);
-						this->bind_flags = (D3D11_BIND_FLAG)(this->bind_flags | bind_flags);
+						this->bind_flags = (D3D11_BIND_FLAG)needed_bind;
 						this->resource = res;
 						this->device = mOrigDevice1;
 						this->is_null = false;
 						this->substantiated = true;
 						this->ds_is_priority_asset = IsPriorityCharacterOrEquipment(this->name);
-						this->ds_last_used_frame = G->frame_no;
+						this->ds_last_used_us = G->gSystemTickCount;
 						if (job->byte_size > 0) {
 							this->ds_resident_bytes = job->byte_size;
 							g_ds_resident_bytes.fetch_add(job->byte_size, std::memory_order_relaxed);
@@ -7447,6 +7474,8 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 						}
 						return;
 					}
+				} else {
+					this->bind_flags = (D3D11_BIND_FLAG)needed_bind;
 				}
 				{
 					std::lock_guard<std::mutex> lock(g_async_cr_mutex);
@@ -7457,6 +7486,7 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 					std::lock_guard<std::mutex> lock(g_async_cr_mutex);
 					async_job.reset();
 				}
+				ds_fallback_sync = true;
 			} else {
 				LogOverlayW(LOG_WARNING, L"Failed to load custom texture resource %ls: 0x%x\n", filename.c_str(), job->hr);
 				{
@@ -7489,7 +7519,11 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 	                                                            ? (D3D11_RESOURCE_MISC_FLAG)override_misc_flags
 	                                                            : effective_misc;
 
-	if (!filename.empty() &&
+	const DirectStorageLoader::DirectStorageConfig ds_cfg = DirectStorageLoader::GetConfig();
+	if (ds_cfg.enabled &&
+	    ds_cfg.async_loading &&
+	    !ds_fallback_sync &&
+	    !filename.empty() &&
 	    override_type != CustomResourceType::BUFFER &&
 	    override_type != CustomResourceType::STRUCTURED_BUFFER &&
 	    override_type != CustomResourceType::RAW_BUFFER &&
@@ -7696,20 +7730,32 @@ void CustomResource::LoadFromFile(ID3D11Device *mOrigDevice1)
 	// Needs to be called at some point before CreateXXXTextureFromFile:
 	EnsureCOM();
 
+	const bool ds_enabled = DirectStorageLoader::GetConfig().enabled;
 	auto dot = filename.rfind(L".");
 	ext = (dot != wstring::npos) ? filename.substr(dot) : L"";
 	if (!_wcsicmp(ext.c_str(), L".gdds")) {
+		if (!ds_enabled) {
+			LogOverlayW(LOG_WARNING, L"Cannot load .gdds resource %ls while DirectStorage is disabled\n", filename.c_str());
+			return;
+		}
 		LogInfoW(L"Loading custom resource %s as GDDS (DirectStorage), bind_flags=0x%03x\n", filename.c_str(), bind_flags);
 		hr = DirectStorageLoader::CreateGddsTextureFromFileEx(mOrigDevice1,
 				filename.c_str(), bind_flags, misc_flags,
 				static_cast<int>(override_color_space), &resource);
 	} else if (!_wcsicmp(ext.c_str(), L".dds")) {
-		LogInfoW(L"Loading custom resource %s as DDS (DirectStorage), bind_flags=0x%03x\n", filename.c_str(), bind_flags);
-		hr = DirectStorageLoader::CreateDdsTextureFromFileEx(mOrigDevice1,
-				filename.c_str(), bind_flags, misc_flags,
-				static_cast<int>(override_color_space), &resource);
+		if (ds_enabled && !ds_fallback_sync) {
+			LogInfoW(L"Loading custom resource %s as DDS (DirectStorage), bind_flags=0x%03x\n", filename.c_str(), bind_flags);
+			hr = DirectStorageLoader::CreateDdsTextureFromFileEx(mOrigDevice1,
+					filename.c_str(), bind_flags, misc_flags,
+					static_cast<int>(override_color_space), &resource);
+		} else {
+			hr = E_NOTIMPL;
+		}
 		if (FAILED(hr)) {
-			LogInfoW(L"DirectStorage DDS fast-path skipped/failed (0x%x), falling back to DirectXTK for %s\n", hr, filename.c_str());
+			if (ds_enabled && !ds_fallback_sync)
+				LogInfoW(L"DirectStorage DDS fast-path skipped/failed (0x%x), falling back to DirectXTK for %s\n", hr, filename.c_str());
+			else
+				LogInfoW(L"Loading custom resource %s as DDS (DirectXTK), bind_flags=0x%03x\n", filename.c_str(), bind_flags);
 			hr = DirectX::CreateDDSTextureFromFileEx(mOrigDevice1,
 					filename.c_str(), 0,
 					D3D11_USAGE_DEFAULT, bind_flags, 0, misc_flags,
@@ -7996,7 +8042,8 @@ void CustomResource::ResetRuntimeState()
 		g_ds_resident_bytes.fetch_sub(ds_resident_bytes, std::memory_order_relaxed);
 		ds_resident_bytes = 0;
 	}
-	ds_last_used_frame = 0;
+	ds_last_used_us = 0;
+	ds_fallback_sync = false;
 	if (resource) {
 		resource->Release();
 		resource = nullptr;
@@ -11541,7 +11588,7 @@ ID3D11Resource *ResourceCopyTarget::GetResource(CommandListState *state, Resourc
 			info->size = custom_resource->buf_size;
 
 			if (custom_resource->ds_resident_bytes > 0)
-				custom_resource->ds_last_used_frame = G->frame_no;
+				custom_resource->ds_last_used_us = G->gSystemTickCount;
 
 			if (custom_resource->is_null) {
 				// Optimisation to allow the resource to be set to null
@@ -14432,11 +14479,15 @@ void ResourceCopyOperation::CopyResolvedSource(CommandListState *state, const Re
 void ShaderResourceBindBatch::run(CommandListState *state)
 {
 	ID3D11ShaderResourceView *views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+	std::bitset<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> slot_written;
 
 	COMMAND_LIST_LOG(state, "batched %lcs-t%u..%u {\n", shader_type, first_slot, first_slot + count - 1);
 
-	if (prefetch_current_bindings)
+	if (prefetch_current_bindings) {
 		state->slot_cache->GetShaderResources(state->mOrigContext1, shader_type, first_slot, count, views);
+		for (unsigned i = 0; i < count; i++)
+			slot_written.set(i);
+	}
 
 	for (auto &op : operations) {
 		DeferredBinding binding;
@@ -14445,18 +14496,27 @@ void ShaderResourceBindBatch::run(CommandListState *state)
 		op->run(state);
 		op->deferred = NULL;
 
-		if (!binding.assigned)
-			continue; // unless_null with a null source keeps the current binding
-
-		// Only the view is bound to a t slot:
-		if (binding.resource)
-			binding.resource->Release();
-
 		// Through BatchTarget(), not dst:
 		// a folded if/elif/else chain leaves its own dst unset,
 		// and the slot it drives is its branches'.
 		// Reading dst here would index from slot 0:
 		unsigned i = op->BatchTarget(BatchDirection::Bind).slot - first_slot;
+
+		if (!binding.assigned) {
+			// Preserve the current slot binding when an operation skipped
+			// (e.g. unless_null with a null source or an async-loading resource):
+			if (!slot_written.test(i)) {
+				state->slot_cache->GetShaderResources(state->mOrigContext1, shader_type, first_slot + i, 1, &views[i]);
+				slot_written.set(i);
+			}
+			continue;
+		}
+
+		// Only the view is bound to a t slot:
+		if (binding.resource)
+			binding.resource->Release();
+
+		slot_written.set(i);
 		if (views[i])
 			views[i]->Release();
 		views[i] = (ID3D11ShaderResourceView*)binding.view;

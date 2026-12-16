@@ -644,8 +644,9 @@ public:
 	bool substantiated;
 	std::shared_ptr<DirectStorageLoader::AsyncTextureJob> async_job;
 	uint64_t ds_resident_bytes;
-	unsigned ds_last_used_frame;
+	uint64_t ds_last_used_us;
 	bool ds_is_priority_asset;
+	bool ds_fallback_sync;
 
 	// Used to override description when copying or synthesise resources
 	// from scratch:

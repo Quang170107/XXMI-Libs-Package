@@ -34,6 +34,43 @@ XXMI DLL significantly extends the original 3DMigoto INI scripting system with n
 * Periodic auto-saving of persistent variables to `d3dx_user.ini` (every minute by default).
 * UTF-8 support for file paths and namespaces.
 
+## DirectStorage Texture Loader
+
+This fork integrates Microsoft DirectStorage (`dstorage.dll` / `dstoragecore.dll`) for asynchronous NVMe texture streaming and GDeflate decompression:
+
+- **Async & Multi-Mip Support:** Streams single-mip and multi-mip 2D `.dds` / `.gdds` textures (with hybrid D3D11/D3D12 shared-handle zero-copy plus memory-staged fallback for formats like `BC7_UNORM` and tail mips).
+- **Zero-INI Shadow `.gdds`:** When `prefer_shadow_gdds = true` (default), requesting `texture.dds` automatically loads a sibling `texture.gdds` if present without modifying mod `.ini` files.
+- **Hardware Auto-Profiling & LRU Eviction:** Detects UMA vs discrete GPU, adapter memory budget, and CPU count, with time-based idle eviction.
+
+### Optional `[DirectStorage]` `d3dx.ini` Settings
+
+```ini
+[DirectStorage]
+enabled = true
+async_loading = true
+prefer_shadow_gdds = true
+; 0 = auto (32 MB UMA / <=8 GB VRAM, 64 MB dGPU >8 GB)
+staging_buffer_mb = 0
+; -1 = auto (enabled), 0 = CPU only, 1 = force GPU decompression
+gpu_decompression = -1
+; 0 = auto
+cpu_decompression_threads = 0
+submit_threads = 0
+vram_soft_cap_mb = 0
+eviction_vram_pct = 78
+critical_vram_pct = 88
+scene_idle_seconds = 120
+priority_idle_seconds = 600
+```
+
+### Packing Mods with `dds2gdds`
+
+Place `dstorage.dll` and `dstoragecore.dll` next to `dds2gdds.exe` (or in `PATH`), then pack a mod folder recursively into sibling `.gdds` files:
+
+```powershell
+dds2gdds.exe "C:\Path\To\Mods" --threads 8
+```
+
 ## Building from Source
 
 See [Building XXMI DLL](docs/BUILDING.md) for prerequisites and build instructions.

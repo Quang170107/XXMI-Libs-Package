@@ -24,8 +24,37 @@ enum class AsyncJobState : int
 enum class AsyncPreloadTier : uint8_t
 {
 	ON_DEMAND = 0,
-	PRIORITY_PRELOAD = 1, // Character / Equipment assets (up to 80% VRAM budget)
-	SCENE_PRELOAD = 2,    // NPC / Object assets (up to 65% VRAM budget)
+	PRIORITY_PRELOAD = 1, // Priority / character / active assets
+	SCENE_PRELOAD = 2,    // Scene / object / sibling assets
+};
+
+struct DirectStorageConfig
+{
+	bool enabled = true;
+	bool async_loading = true;
+	bool prefer_shadow_gdds = true;
+	uint32_t staging_buffer_mb = 0;         // 0 = auto (32 MB UMA / <=8GB, 64 MB dGPU >8GB)
+	int gpu_decompression = -1;             // -1 = auto (enabled), 0 = CPU only, 1 = force GPU
+	uint32_t cpu_decompression_threads = 0; // 0 = auto
+	uint32_t submit_threads = 0;            // 0 = auto (2)
+	uint32_t vram_soft_cap_mb = 0;          // 0 = auto from adapter budget & UMA status
+	uint32_t eviction_vram_pct = 78;
+	uint32_t critical_vram_pct = 88;
+	uint32_t scene_idle_seconds = 120;
+	uint32_t priority_idle_seconds = 600;
+};
+
+struct DirectStorageStats
+{
+	uint64_t textures_loaded = 0;
+	uint64_t gdds_loaded = 0;
+	uint64_t dds_loaded = 0;
+	uint64_t shadow_gdds_hits = 0;
+	uint64_t fallbacks = 0;
+	uint64_t failures = 0;
+	uint64_t batches_submitted = 0;
+	uint64_t total_bytes_loaded = 0;
+	uint64_t total_load_us = 0;
 };
 
 struct AsyncTextureJob
@@ -35,6 +64,7 @@ struct AsyncTextureJob
 	HRESULT hr = S_OK;
 	UINT64 fence_value = 0;
 	UINT64 byte_size = 0;
+	UINT created_bind_flags = 0;
 	Microsoft::WRL::ComPtr<ID3D11Resource> resource;
 
 	ID3D11Resource *TakeResource()
@@ -42,6 +72,14 @@ struct AsyncTextureJob
 		return resource.Detach();
 	}
 };
+
+void SetConfig(const DirectStorageConfig &cfg);
+DirectStorageConfig GetConfig();
+DirectStorageStats GetStats();
+void LogStatsSummary();
+
+bool IsUmaAdapter();
+UINT64 GetEffectiveSoftCapBytes();
 
 // color_space_override matches CustomColorSpace values:
 //   0 = DEFAULT, 1 = FORCE_SRGB, 2 = IGNORE_SRGB (Linear)
@@ -75,6 +113,7 @@ bool QueryLocalVramUsage(UINT64 *out_usage_bytes, UINT64 *out_budget_bytes);
 
 void WaitFenceOnImmediateContext(ID3D11Device *device, UINT64 fence_value);
 
+void ShutdownForDevice(ID3D11Device *device);
 void Shutdown();
 
 } // namespace DirectStorageLoader

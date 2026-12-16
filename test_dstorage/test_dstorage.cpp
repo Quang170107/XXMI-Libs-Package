@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #define NOMINMAX
 #include <Windows.h>
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <d3d12.h>
 #include <dxgi.h>
 #include <dstorage.h>
@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,7 @@
 #pragma comment(lib, "dxgi.lib")
 
 using Microsoft::WRL::ComPtr;
+namespace fs = std::filesystem;
 
 static bool IsBlockCompressedFmt(DXGI_FORMAT fmt)
 {
@@ -73,10 +75,6 @@ static bool ReadTextureMip(
 	tex->GetDesc(&desc);
 
 	D3D11_TEXTURE2D_DESC sdesc = desc;
-	sdesc.MipLevels = 1;
-	sdesc.ArraySize = 1;
-	sdesc.Width = (std::max)(1u, desc.Width >> mip);
-	sdesc.Height = (std::max)(1u, desc.Height >> mip);
 	sdesc.Usage = D3D11_USAGE_STAGING;
 	sdesc.BindFlags = 0;
 	sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -86,17 +84,19 @@ static bool ReadTextureMip(
 	if (FAILED(dev->CreateTexture2D(&sdesc, nullptr, &staging)))
 		return false;
 
-	ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, tex, mip, nullptr);
+	ctx->CopySubresourceRegion(staging.Get(), mip, 0, 0, 0, tex, mip, nullptr);
 	ctx->Flush();
 
 	D3D11_MAPPED_SUBRESOURCE mapped = {};
-	if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+	if (FAILED(ctx->Map(staging.Get(), mip, D3D11_MAP_READ, 0, &mapped)))
 		return false;
 
+	const UINT mip_w = (std::max)(1u, desc.Width >> mip);
+	const UINT mip_h = (std::max)(1u, desc.Height >> mip);
 	const bool bc = IsBlockCompressedFmt(desc.Format);
 	const uint32_t eb = FormatElemBytes(desc.Format);
-	const uint32_t row_blocks = bc ? ((sdesc.Width + 3u) / 4u) : sdesc.Width;
-	out_num_rows = bc ? ((sdesc.Height + 3u) / 4u) : sdesc.Height;
+	const uint32_t row_blocks = bc ? ((mip_w + 3u) / 4u) : mip_w;
+	out_num_rows = bc ? ((mip_h + 3u) / 4u) : mip_h;
 	out_row_bytes = row_blocks * eb;
 
 	out_tight_bytes.resize(static_cast<size_t>(out_row_bytes) * out_num_rows);
@@ -107,11 +107,59 @@ static bool ReadTextureMip(
 			src + static_cast<size_t>(r) * mapped.RowPitch,
 			out_row_bytes);
 	}
-	ctx->Unmap(staging.Get(), 0);
+	ctx->Unmap(staging.Get(), mip);
 	return true;
 }
 
-static bool CompareTextures(ID3D11Device *dev, ID3D11DeviceContext *ctx, const wchar_t *dds_path)
+static bool CompareResourceVsDirectXTK(
+	ID3D11Device *dev,
+	ID3D11DeviceContext *ctx,
+	ID3D11Resource *res_ds,
+	ID3D11Resource *res_tk,
+	const char *label)
+{
+	ComPtr<ID3D11Texture2D> tex_tk, tex_ds;
+	res_tk->QueryInterface(IID_PPV_ARGS(&tex_tk));
+	res_ds->QueryInterface(IID_PPV_ARGS(&tex_ds));
+	if (!tex_tk || !tex_ds) {
+		std::printf("FAIL (%s): QueryInterface ID3D11Texture2D failed\n", label);
+		return false;
+	}
+
+	D3D11_TEXTURE2D_DESC d_tk = {}, d_ds = {};
+	tex_tk->GetDesc(&d_tk);
+	tex_ds->GetDesc(&d_ds);
+
+	if (d_tk.Width != d_ds.Width || d_tk.Height != d_ds.Height ||
+	    d_tk.MipLevels != d_ds.MipLevels || d_tk.Format != d_ds.Format) {
+		std::printf("FAIL (%s): Descriptor mismatch! tk=(%ux%u m=%u fmt=%u) ds=(%ux%u m=%u fmt=%u)\n",
+		            label,
+		            d_tk.Width, d_tk.Height, d_tk.MipLevels, static_cast<unsigned>(d_tk.Format),
+		            d_ds.Width, d_ds.Height, d_ds.MipLevels, static_cast<unsigned>(d_ds.Format));
+		return false;
+	}
+
+	for (UINT m = 0; m < d_tk.MipLevels; ++m) {
+		std::vector<uint8_t> b_tk, b_ds;
+		uint32_t rb1 = 0, nr1 = 0, rb2 = 0, nr2 = 0;
+		if (!ReadTextureMip(dev, ctx, tex_tk.Get(), m, b_tk, rb1, nr1) ||
+		    !ReadTextureMip(dev, ctx, tex_ds.Get(), m, b_ds, rb2, nr2)) {
+			std::printf("FAIL (%s): Staging readback failed on mip %u\n", label, m);
+			return false;
+		}
+		if (b_tk != b_ds) {
+			size_t first_diff = 0;
+			while (first_diff < b_tk.size() && b_tk[first_diff] == b_ds[first_diff])
+				++first_diff;
+			std::printf("FAIL (%s): Mip %u byte mismatch at offset %zu / %zu (tk=0x%02X ds=0x%02X)\n",
+			            label, m, first_diff, b_tk.size(), b_tk[first_diff], b_ds[first_diff]);
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool CompareTextures(ID3D11Device *dev, ID3D11DeviceContext *ctx, const wchar_t *dds_path, bool require_ds = false)
 {
 	std::printf("\n--- Testing DDS: %ls ---\n", dds_path);
 
@@ -131,67 +179,47 @@ static bool CompareTextures(ID3D11Device *dev, ID3D11DeviceContext *ctx, const w
 	HRESULT hr_ds = DirectStorageLoader::CreateDdsTextureFromFileEx(
 		dev, dds_path, D3D11_BIND_SHADER_RESOURCE, 0, 0, &res_ds);
 	auto t3 = std::chrono::high_resolution_clock::now();
-	if (hr_ds == E_NOTIMPL) {
+	if (hr_ds == E_NOTIMPL && !require_ds) {
 		std::printf("PASS: DirectStorage cleanly returned E_NOTIMPL (fallback to DirectXTK %.2f ms)\n",
 		            std::chrono::duration<double, std::milli>(t1 - t0).count());
 		return true;
 	}
 	if (FAILED(hr_ds)) {
-		std::printf("DirectStorage DDS failed: 0x%08X\n", static_cast<unsigned>(hr_ds));
+		std::printf("FAIL: DirectStorage DDS failed: 0x%08X\n", static_cast<unsigned>(hr_ds));
 		return false;
 	}
 
 	const double ms_tk = std::chrono::duration<double, std::milli>(t1 - t0).count();
 	const double ms_ds = std::chrono::duration<double, std::milli>(t3 - t2).count();
 
-	ComPtr<ID3D11Texture2D> tex_tk, tex_ds;
+	ComPtr<ID3D11Texture2D> tex_tk;
 	res_tk.As(&tex_tk);
-	res_ds.As(&tex_ds);
-
-	D3D11_TEXTURE2D_DESC d_tk = {}, d_ds = {};
+	D3D11_TEXTURE2D_DESC d_tk = {};
 	tex_tk->GetDesc(&d_tk);
-	tex_ds->GetDesc(&d_ds);
 
 	std::printf("Desc: %ux%u mips=%u fmt=%u | DirectXTK=%.2f ms, DirectStorage=%.2f ms\n",
 	            d_tk.Width, d_tk.Height, d_tk.MipLevels, static_cast<unsigned>(d_tk.Format), ms_tk, ms_ds);
 
-	if (d_tk.Width != d_ds.Width || d_tk.Height != d_ds.Height ||
-	    d_tk.MipLevels != d_ds.MipLevels || d_tk.Format != d_ds.Format) {
-		std::printf("FAIL: Descriptor mismatch!\n");
+	if (!CompareResourceVsDirectXTK(dev, ctx, res_ds.Get(), res_tk.Get(), "DDS"))
 		return false;
-	}
-
-	for (UINT m = 0; m < d_tk.MipLevels; ++m) {
-		std::vector<uint8_t> b_tk, b_ds;
-		uint32_t rb1 = 0, nr1 = 0, rb2 = 0, nr2 = 0;
-		if (!ReadTextureMip(dev, ctx, tex_tk.Get(), m, b_tk, rb1, nr1) ||
-		    !ReadTextureMip(dev, ctx, tex_ds.Get(), m, b_ds, rb2, nr2)) {
-			std::printf("FAIL: Staging readback failed on mip %u\n", m);
-			return false;
-		}
-		if (b_tk != b_ds) {
-			size_t first_diff = 0;
-			while (first_diff < b_tk.size() && b_tk[first_diff] == b_ds[first_diff])
-				++first_diff;
-			std::printf("FAIL: Mip %u byte mismatch at offset %zu / %zu (tk=0x%02X ds=0x%02X)\n",
-			            m, first_diff, b_tk.size(), b_tk[first_diff], b_ds[first_diff]);
-			return false;
-		}
-	}
 
 	std::printf("PASS: All %u mips 100%% byte-identical!\n", d_tk.MipLevels);
 	return true;
 }
 
-static bool TestGddsRoundtrip(ID3D11Device *dev, ID3D11DeviceContext *ctx, const wchar_t *dds_path, const wchar_t *gdds_path)
+static bool BuildGddsFromDds(
+	ID3D11Device *dev,
+	ID3D11DeviceContext *ctx,
+	const wchar_t *dds_path,
+	const wchar_t *gdds_path,
+	UINT *out_mips = nullptr,
+	UINT *out_streams = nullptr)
 {
-	std::printf("\n--- Testing GDDS (GDeflate GPU Decompression) Roundtrip ---\n");
-
 	ComPtr<ID3D11Resource> res_tk;
 	if (FAILED(DirectX::CreateDDSTextureFromFileEx(
 			dev, dds_path, 0, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0,
 			DirectX::DDS_LOADER_DEFAULT, &res_tk, nullptr, nullptr))) {
-		std::printf("FAIL: Could not load source DDS for GDDS test\n");
+		std::printf("FAIL: Could not load source DDS for GDDS build\n");
 		return false;
 	}
 
@@ -199,21 +227,6 @@ static bool TestGddsRoundtrip(ID3D11Device *dev, ID3D11DeviceContext *ctx, const
 	res_tk.As(&tex_tk);
 	D3D11_TEXTURE2D_DESC desc = {};
 	tex_tk->GetDesc(&desc);
-
-	std::vector<uint8_t> mip0;
-	uint32_t row_bytes = 0, num_rows = 0;
-	if (!ReadTextureMip(dev, ctx, tex_tk.Get(), 0, mip0, row_bytes, num_rows)) {
-		std::printf("FAIL: ReadTextureMip failed\n");
-		return false;
-	}
-
-	const uint32_t d3d12_row_pitch = (row_bytes + 255u) & ~255u;
-	std::vector<uint8_t> pitched(static_cast<size_t>(d3d12_row_pitch) * num_rows, 0);
-	for (uint32_t r = 0; r < num_rows; ++r) {
-		std::memcpy(pitched.data() + static_cast<size_t>(r) * d3d12_row_pitch,
-		            mip0.data() + static_cast<size_t>(r) * row_bytes,
-		            row_bytes);
-	}
 
 	HMODULE h_ds = LoadLibraryW(L"dstorage.dll");
 	if (!h_ds) {
@@ -235,9 +248,6 @@ static bool TestGddsRoundtrip(ID3D11Device *dev, ID3D11DeviceContext *ctx, const
 		return false;
 	}
 
-	const uint32_t max_stream_bytes = 8u * 1024u * 1024u;
-	const uint32_t rows_per_stream = (std::max)(1u, max_stream_bytes / d3d12_row_pitch);
-
 	struct StreamChunk
 	{
 		uint64_t offset;
@@ -246,22 +256,34 @@ static bool TestGddsRoundtrip(ID3D11Device *dev, ID3D11DeviceContext *ctx, const
 		std::vector<uint8_t> payload;
 	};
 	std::vector<StreamChunk> streams;
-	for (uint32_t r = 0; r < num_rows; r += rows_per_stream) {
-		const uint32_t chunk_rows = (std::min)(rows_per_stream, num_rows - r);
-		const uint32_t uncomp_size = chunk_rows * d3d12_row_pitch;
-		const uint8_t *src_ptr = pitched.data() + static_cast<size_t>(r) * d3d12_row_pitch;
+	const uint32_t max_stream_bytes = 8u * 1024u * 1024u;
 
-		std::vector<uint8_t> comp_buf(codec->CompressBufferBound(uncomp_size));
-		size_t comp_size = 0;
-		hr = codec->CompressBuffer(
-			src_ptr, uncomp_size, DSTORAGE_COMPRESSION_BEST_RATIO,
-			comp_buf.data(), comp_buf.size(), &comp_size);
-		if (FAILED(hr)) {
-			std::printf("FAIL: CompressBuffer failed: 0x%08X\n", static_cast<unsigned>(hr));
+	for (UINT m = 0; m < desc.MipLevels; ++m) {
+		std::vector<uint8_t> mip_bytes;
+		uint32_t row_bytes = 0, num_rows = 0;
+		if (!ReadTextureMip(dev, ctx, tex_tk.Get(), m, mip_bytes, row_bytes, num_rows)) {
+			std::printf("FAIL: ReadTextureMip failed on mip %u\n", m);
 			return false;
 		}
-		comp_buf.resize(comp_size);
-		streams.push_back({0, static_cast<uint32_t>(comp_size), uncomp_size, std::move(comp_buf)});
+
+		const uint32_t rows_per_stream = (std::max)(1u, max_stream_bytes / (row_bytes ? row_bytes : 1u));
+		for (uint32_t r = 0; r < num_rows; r += rows_per_stream) {
+			const uint32_t chunk_rows = (std::min)(rows_per_stream, num_rows - r);
+			const uint32_t uncomp_size = chunk_rows * row_bytes;
+			const uint8_t *src_ptr = mip_bytes.data() + static_cast<size_t>(r) * row_bytes;
+
+			std::vector<uint8_t> comp_buf(codec->CompressBufferBound(uncomp_size));
+			size_t comp_size = 0;
+			hr = codec->CompressBuffer(
+				src_ptr, uncomp_size, DSTORAGE_COMPRESSION_BEST_RATIO,
+				comp_buf.data(), comp_buf.size(), &comp_size);
+			if (FAILED(hr)) {
+				std::printf("FAIL: CompressBuffer failed: 0x%08X\n", static_cast<unsigned>(hr));
+				return false;
+			}
+			comp_buf.resize(comp_size);
+			streams.push_back({0, static_cast<uint32_t>(comp_size), uncomp_size, std::move(comp_buf)});
+		}
 	}
 
 	const uint32_t stream_count = static_cast<uint32_t>(streams.size());
@@ -273,8 +295,8 @@ static bool TestGddsRoundtrip(ID3D11Device *dev, ID3D11DeviceContext *ctx, const
 
 	std::vector<uint8_t> header(148, 0);
 	std::memcpy(header.data(), "GDDS", 4);
-	uint32_t dds_size = 124, dds_flags = 0x1007;
-	uint32_t h = desc.Height, w = desc.Width, mips = 1;
+	uint32_t dds_size = 124, dds_flags = 0x1007u | (desc.MipLevels > 1 ? 0x20000u : 0u);
+	uint32_t h = desc.Height, w = desc.Width, mips = desc.MipLevels;
 	uint32_t pf_size = 32, pf_flags = 4, fourcc = 0x30315844; // DX10
 	uint32_t fmt = static_cast<uint32_t>(desc.Format), dim = 3, arr = 1;
 	std::memcpy(header.data() + 4, &dds_size, 4);
@@ -292,7 +314,7 @@ static bool TestGddsRoundtrip(ID3D11Device *dev, ID3D11DeviceContext *ctx, const
 
 	FILE *f = nullptr;
 	if (_wfopen_s(&f, gdds_path, L"wb") != 0 || !f) {
-		std::printf("FAIL: Could not create temp GDDS file\n");
+		std::printf("FAIL: Could not create GDDS file\n");
 		return false;
 	}
 	std::fwrite(header.data(), 1, header.size(), f);
@@ -308,12 +330,29 @@ static bool TestGddsRoundtrip(ID3D11Device *dev, ID3D11DeviceContext *ctx, const
 	}
 	std::fclose(f);
 
+	if (out_mips) *out_mips = desc.MipLevels;
+	if (out_streams) *out_streams = stream_count;
+	return true;
+}
+
+static bool TestGddsRoundtrip(ID3D11Device *dev, ID3D11DeviceContext *ctx, const wchar_t *dds_path, const wchar_t *gdds_path)
+{
+	std::printf("\n--- Testing GDDS Roundtrip: %ls ---\n", dds_path);
+
+	UINT mips = 0, stream_count = 0;
+	if (!BuildGddsFromDds(dev, ctx, dds_path, gdds_path, &mips, &stream_count))
+		return false;
+
+	ComPtr<ID3D11Resource> res_tk;
+	DirectX::CreateDDSTextureFromFileEx(
+		dev, dds_path, 0, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0,
+		DirectX::DDS_LOADER_DEFAULT, &res_tk, nullptr, nullptr);
+
 	ComPtr<ID3D11Resource> res_gdds;
 	auto t0 = std::chrono::high_resolution_clock::now();
-	hr = DirectStorageLoader::CreateGddsTextureFromFileEx(
+	HRESULT hr = DirectStorageLoader::CreateGddsTextureFromFileEx(
 		dev, gdds_path, D3D11_BIND_SHADER_RESOURCE, 0, 0, &res_gdds);
 	auto t1 = std::chrono::high_resolution_clock::now();
-	DeleteFileW(gdds_path);
 
 	if (FAILED(hr)) {
 		std::printf("FAIL: CreateGddsTextureFromFileEx failed: 0x%08X\n", static_cast<unsigned>(hr));
@@ -321,37 +360,72 @@ static bool TestGddsRoundtrip(ID3D11Device *dev, ID3D11DeviceContext *ctx, const
 	}
 
 	const double ms_gdds = std::chrono::duration<double, std::milli>(t1 - t0).count();
+	if (!CompareResourceVsDirectXTK(dev, ctx, res_gdds.Get(), res_tk.Get(), "GDDS"))
+		return false;
+
 	ComPtr<ID3D11Texture2D> tex_gdds;
 	res_gdds.As(&tex_gdds);
+	D3D11_TEXTURE2D_DESC desc = {};
+	tex_gdds->GetDesc(&desc);
 
-	std::vector<uint8_t> gdds_mip0;
-	uint32_t rb2 = 0, nr2 = 0;
-	if (!ReadTextureMip(dev, ctx, tex_gdds.Get(), 0, gdds_mip0, rb2, nr2)) {
-		std::printf("FAIL: Readback of GDDS texture failed\n");
-		return false;
-	}
-
-	if (mip0 != gdds_mip0) {
-		std::printf("FAIL: GDDS decompressed pixel mismatch!\n");
-		return false;
-	}
-
-	std::printf("PASS: GDDS %ux%u (%u streams, %.2f ms) 100%% byte-identical to original mip0!\n",
-	            desc.Width, desc.Height, stream_count, ms_gdds);
+	std::printf("PASS: GDDS %ux%u mips=%u (%u streams, %.2f ms) 100%% byte-identical across all mips!\n",
+	            desc.Width, desc.Height, desc.MipLevels, stream_count, ms_gdds);
 	return true;
 }
 
-static bool TestAsyncBatch(ID3D11Device *dev, ID3D11DeviceContext *ctx, int count, wchar_t **paths)
+static bool TestShadowGddsAutoResolution(ID3D11Device *dev, ID3D11DeviceContext *ctx, const wchar_t *dds_path, const wchar_t *sibling_gdds_path)
 {
-	std::printf("\n--- Testing Async Preload Batch (%d files) ---\n", count);
+	std::printf("\n--- Testing Zero-INI Shadow GDDS Auto-Resolution ---\n");
+
+	if (!BuildGddsFromDds(dev, ctx, dds_path, sibling_gdds_path))
+		return false;
+
+	const uint64_t hits_before = DirectStorageLoader::GetStats().shadow_gdds_hits;
+
+	ComPtr<ID3D11Resource> res_ds;
+	HRESULT hr = DirectStorageLoader::CreateDdsTextureFromFileEx(
+		dev, dds_path, D3D11_BIND_SHADER_RESOURCE, 0, 0, &res_ds);
+	if (FAILED(hr)) {
+		std::printf("FAIL: CreateDdsTextureFromFileEx with shadow GDDS failed: 0x%08X\n", static_cast<unsigned>(hr));
+		return false;
+	}
+
+	const uint64_t hits_after = DirectStorageLoader::GetStats().shadow_gdds_hits;
+	if (hits_after <= hits_before) {
+		std::printf("FAIL: shadow_gdds_hits did not increment (%llu -> %llu)\n",
+		            static_cast<unsigned long long>(hits_before),
+		            static_cast<unsigned long long>(hits_after));
+		return false;
+	}
+
+	ComPtr<ID3D11Resource> res_tk;
+	DirectX::CreateDDSTextureFromFileEx(
+		dev, dds_path, 0, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0,
+		DirectX::DDS_LOADER_DEFAULT, &res_tk, nullptr, nullptr);
+
+	if (!CompareResourceVsDirectXTK(dev, ctx, res_ds.Get(), res_tk.Get(), "ShadowGDDS"))
+		return false;
+
+	std::printf("PASS: Shadow .gdds auto-resolved from .dds path (shadow_gdds_hits=%llu)!\n",
+	            static_cast<unsigned long long>(hits_after));
+	return true;
+}
+
+static bool TestAsyncBatch(ID3D11Device *dev, ID3D11DeviceContext *ctx, int count, const wchar_t *const *paths)
+{
+	std::printf("\n--- Testing Multi-Tier Async Batch (%d files) ---\n", count);
 
 	auto t_enq0 = std::chrono::high_resolution_clock::now();
 	std::vector<std::shared_ptr<DirectStorageLoader::AsyncTextureJob>> jobs;
 	jobs.reserve(count);
 	for (int i = 0; i < count; ++i) {
+		const auto tier = (i % 3 == 0)
+		                      ? DirectStorageLoader::AsyncPreloadTier::ON_DEMAND
+		                      : ((i % 3 == 1)
+		                             ? DirectStorageLoader::AsyncPreloadTier::PRIORITY_PRELOAD
+		                             : DirectStorageLoader::AsyncPreloadTier::SCENE_PRELOAD);
 		jobs.push_back(DirectStorageLoader::EnqueueAsync(
-			dev, paths[i], D3D11_BIND_SHADER_RESOURCE, 0, 0,
-			DirectStorageLoader::AsyncPreloadTier::PRIORITY_PRELOAD));
+			dev, paths[i], D3D11_BIND_SHADER_RESOURCE, 0, 0, tier));
 	}
 	auto t_enq1 = std::chrono::high_resolution_clock::now();
 	const double enq_ms = std::chrono::duration<double, std::milli>(t_enq1 - t_enq0).count();
@@ -382,13 +456,9 @@ static bool TestAsyncBatch(ID3D11Device *dev, ID3D11DeviceContext *ctx, int coun
 
 	for (int i = 0; i < count; ++i) {
 		const auto st = jobs[i]->state.load(std::memory_order_acquire);
-		if (st == DirectStorageLoader::AsyncJobState::FALLBACK_SYNC) {
-			std::printf("  [%d] FALLBACK_SYNC (expected for multi-mip/unsupported): %ls\n", i, paths[i]);
-			continue;
-		}
 		if (st != DirectStorageLoader::AsyncJobState::READY) {
-			std::printf("FAIL: [%d] job failed with hr=0x%08X: %ls\n",
-			            i, static_cast<unsigned>(jobs[i]->hr), paths[i]);
+			std::printf("FAIL: [%d] job state=%d hr=0x%08X: %ls\n",
+			            i, static_cast<int>(st), static_cast<unsigned>(jobs[i]->hr), paths[i]);
 			return false;
 		}
 		ComPtr<ID3D11Resource> res_ds;
@@ -403,40 +473,187 @@ static bool TestAsyncBatch(ID3D11Device *dev, ID3D11DeviceContext *ctx, int coun
 			return false;
 		}
 
-		ComPtr<ID3D11Texture2D> t_ds, t_tk;
-		res_ds.As(&t_ds);
-		res_tk.As(&t_tk);
-		std::vector<uint8_t> b_ds, b_tk;
-		uint32_t rb1 = 0, nr1 = 0, rb2 = 0, nr2 = 0;
-		if (!ReadTextureMip(dev, ctx, t_ds.Get(), 0, b_ds, rb1, nr1) ||
-		    !ReadTextureMip(dev, ctx, t_tk.Get(), 0, b_tk, rb2, nr2) ||
-		    b_ds != b_tk) {
-			std::printf("FAIL: [%d] async pixel mismatch vs DirectXTK\n", i);
+		if (!CompareResourceVsDirectXTK(dev, ctx, res_ds.Get(), res_tk.Get(), "Async"))
 			return false;
-		}
+
 		if (jobs[i]->byte_size == 0) {
 			std::printf("FAIL: [%d] byte_size was 0!\n", i);
 			return false;
 		}
-		std::printf("  [%d] PASS async READY (%.1f MB) 100%% byte-identical: %ls\n",
-		            i, static_cast<double>(jobs[i]->byte_size) / (1024.0 * 1024.0), paths[i]);
+		std::printf("  [%d] PASS async READY (%.2f KB) 100%% byte-identical across all mips\n",
+		            i, static_cast<double>(jobs[i]->byte_size) / 1024.0);
 	}
 	UINT64 vram_usage = 0, vram_budget = 0;
 	if (DirectStorageLoader::QueryLocalVramUsage(&vram_usage, &vram_budget)) {
-		std::printf("VRAM after async batch: %llu MB / %llu MB budget\n",
+		std::printf("VRAM after async batch: %llu MB / %llu MB budget (UMA=%s, softCap=%llu MB)\n",
 		            static_cast<unsigned long long>(vram_usage / (1024ull * 1024ull)),
-		            static_cast<unsigned long long>(vram_budget / (1024ull * 1024ull)));
+		            static_cast<unsigned long long>(vram_budget / (1024ull * 1024ull)),
+		            DirectStorageLoader::IsUmaAdapter() ? "true" : "false",
+		            static_cast<unsigned long long>(DirectStorageLoader::GetEffectiveSoftCapBytes() / (1024ull * 1024ull)));
 	}
 	return true;
 }
 
-int wmain(int argc, wchar_t **argv)
+static bool WriteSyntheticDds(
+	const wchar_t *path,
+	uint32_t width,
+	uint32_t height,
+	uint32_t mips,
+	DXGI_FORMAT dxgi_fmt,
+	bool use_dx10,
+	uint32_t legacy_fourcc,
+	uint32_t seed)
 {
-	if (argc < 2) {
-		std::printf("Usage: test_dstorage.exe <path-to-dds-1> [path-to-dds-2 ...]\n");
-		return 1;
+	const bool is_bc = IsBlockCompressedFmt(dxgi_fmt);
+	const uint32_t eb = FormatElemBytes(dxgi_fmt);
+	if (eb == 0)
+		return false;
+
+	std::vector<uint8_t> hdr(use_dx10 ? 148 : 128, 0);
+	std::memcpy(hdr.data(), "DDS ", 4);
+	const uint32_t dds_size = 124;
+	const uint32_t dds_flags = 0x1007u | (mips > 1 ? 0x20000u : 0u);
+	const uint32_t pf_size = 32;
+	const uint32_t caps = 0x1000u | (mips > 1 ? 0x400008u : 0u);
+	std::memcpy(hdr.data() + 4, &dds_size, 4);
+	std::memcpy(hdr.data() + 8, &dds_flags, 4);
+	std::memcpy(hdr.data() + 12, &height, 4);
+	std::memcpy(hdr.data() + 16, &width, 4);
+	std::memcpy(hdr.data() + 28, &mips, 4);
+	std::memcpy(hdr.data() + 76, &pf_size, 4);
+	std::memcpy(hdr.data() + 108, &caps, 4);
+
+	if (use_dx10) {
+		const uint32_t pf_flags = 4; // DDPF_FOURCC
+		const uint32_t fourcc = 0x30315844; // DX10
+		const uint32_t fmt = static_cast<uint32_t>(dxgi_fmt);
+		const uint32_t dim = D3D11_RESOURCE_DIMENSION_TEXTURE2D;
+		const uint32_t arr = 1;
+		std::memcpy(hdr.data() + 80, &pf_flags, 4);
+		std::memcpy(hdr.data() + 84, &fourcc, 4);
+		std::memcpy(hdr.data() + 128, &fmt, 4);
+		std::memcpy(hdr.data() + 132, &dim, 4);
+		std::memcpy(hdr.data() + 140, &arr, 4);
+	} else if (legacy_fourcc != 0) {
+		const uint32_t pf_flags = 4;
+		std::memcpy(hdr.data() + 80, &pf_flags, 4);
+		std::memcpy(hdr.data() + 84, &legacy_fourcc, 4);
+	} else {
+		// RGBA8 uncompressed
+		const uint32_t pf_flags = 0x41u; // RGB + ALPHAPIXELS
+		const uint32_t bpp = 32;
+		const uint32_t rm = 0x000000FFu, gm = 0x0000FF00u, bm = 0x00FF0000u, am = 0xFF000000u;
+		std::memcpy(hdr.data() + 80, &pf_flags, 4);
+		std::memcpy(hdr.data() + 88, &bpp, 4);
+		std::memcpy(hdr.data() + 92, &rm, 4);
+		std::memcpy(hdr.data() + 96, &gm, 4);
+		std::memcpy(hdr.data() + 100, &bm, 4);
+		std::memcpy(hdr.data() + 104, &am, 4);
 	}
 
+	std::vector<uint8_t> payload;
+	uint32_t x = seed ? seed : 0x12345678u;
+	for (uint32_t m = 0; m < mips; ++m) {
+		const uint32_t mw = (std::max)(1u, width >> m);
+		const uint32_t mh = (std::max)(1u, height >> m);
+		const uint32_t rb = is_bc ? ((mw + 3u) / 4u) * eb : mw * eb;
+		const uint32_t nr = is_bc ? ((mh + 3u) / 4u) : mh;
+		const size_t sz = static_cast<size_t>(rb) * nr;
+		const size_t old = payload.size();
+		payload.resize(old + sz);
+		for (size_t i = 0; i < sz; ++i) {
+			x ^= x << 13;
+			x ^= x >> 17;
+			x ^= x << 5;
+			payload[old + i] = static_cast<uint8_t>(x & 0xFFu);
+		}
+	}
+
+	FILE *f = nullptr;
+	if (_wfopen_s(&f, path, L"wb") != 0 || !f)
+		return false;
+	std::fwrite(hdr.data(), 1, hdr.size(), f);
+	std::fwrite(payload.data(), 1, payload.size(), f);
+	std::fclose(f);
+	return true;
+}
+
+static bool RunSelfTest(ID3D11Device *dev, ID3D11DeviceContext *ctx)
+{
+	std::printf("=== Running Self-Contained DirectStorage GPU Test Suite ===\n");
+	fs::path tmp = fs::temp_directory_path() / L"xxmi_ds_selftest";
+	std::error_code ec;
+	fs::remove_all(tmp, ec);
+	fs::create_directories(tmp, ec);
+
+	const fs::path p_rgba_1mip = tmp / L"rgba_256_1mip.dds";
+	const fs::path p_bc7_9mips = tmp / L"bc7_256_9mips.dds";
+	const fs::path p_bc1_8mips = tmp / L"bc1_128_8mips.dds";
+	const fs::path p_bc3_rect  = tmp / L"bc3_256x128_9mips.dds";
+	const fs::path p_bc1_small = tmp / L"bc1_64x64_7mips.dds";
+	const fs::path p_gdds_tmp  = tmp / L"tmp_roundtrip.gdds";
+	const fs::path p_shadow_dds = tmp / L"shadow_test.dds";
+	const fs::path p_shadow_gdds = tmp / L"shadow_test.gdds";
+
+	bool ok = true;
+	ok = ok && WriteSyntheticDds(p_rgba_1mip.c_str(), 256, 256, 1, DXGI_FORMAT_R8G8B8A8_UNORM, false, 0, 101);
+	ok = ok && WriteSyntheticDds(p_bc7_9mips.c_str(), 256, 256, 9, DXGI_FORMAT_BC7_UNORM, true, 0, 202);
+	ok = ok && WriteSyntheticDds(p_bc1_8mips.c_str(), 128, 128, 8, DXGI_FORMAT_BC1_UNORM, false, 0x31545844u /*DXT1*/, 303);
+	ok = ok && WriteSyntheticDds(p_bc3_rect.c_str(), 256, 128, 9, DXGI_FORMAT_BC3_UNORM, false, 0x35545844u /*DXT5*/, 404);
+	ok = ok && WriteSyntheticDds(p_bc1_small.c_str(), 64, 64, 7, DXGI_FORMAT_BC1_UNORM, false, 0x31545844u /*DXT1*/, 505);
+	ok = ok && WriteSyntheticDds(p_shadow_dds.c_str(), 256, 256, 9, DXGI_FORMAT_BC7_UNORM, true, 0, 606);
+
+	if (!ok) {
+		std::printf("FAIL: Failed to synthesize test DDS files\n");
+		fs::remove_all(tmp, ec);
+		return false;
+	}
+
+	ok = ok && CompareTextures(dev, ctx, p_rgba_1mip.c_str(), true);
+	ok = ok && CompareTextures(dev, ctx, p_bc7_9mips.c_str(), true);
+	ok = ok && CompareTextures(dev, ctx, p_bc1_8mips.c_str(), true);
+	ok = ok && CompareTextures(dev, ctx, p_bc3_rect.c_str(), true);
+	ok = ok && CompareTextures(dev, ctx, p_bc1_small.c_str(), true);
+
+	ok = ok && TestGddsRoundtrip(dev, ctx, p_bc7_9mips.c_str(), p_gdds_tmp.c_str());
+	ok = ok && TestGddsRoundtrip(dev, ctx, p_bc1_small.c_str(), p_gdds_tmp.c_str());
+
+	ok = ok && TestShadowGddsAutoResolution(dev, ctx, p_shadow_dds.c_str(), p_shadow_gdds.c_str());
+
+	const wchar_t *batch_paths[] = {
+		p_rgba_1mip.c_str(),
+		p_bc7_9mips.c_str(),
+		p_bc1_8mips.c_str(),
+		p_bc3_rect.c_str(),
+		p_bc1_small.c_str(),
+		p_shadow_dds.c_str(),
+	};
+	ok = ok && TestAsyncBatch(dev, ctx, 6, batch_paths);
+
+	std::printf("\n--- Testing Shutdown & Re-Initialization Lifecycle ---\n");
+	DirectStorageLoader::Shutdown();
+	DirectStorageLoader::WarmupAsync(dev);
+	const bool reinit_ok = CompareTextures(dev, ctx, p_bc7_9mips.c_str(), true);
+	ok = ok && reinit_ok;
+	std::printf("%s: Re-initialization after Shutdown!\n", reinit_ok ? "PASS" : "FAIL");
+
+	const auto stats = DirectStorageLoader::GetStats();
+	std::printf("\nFinal Stats: loaded=%llu gdds=%llu dds=%llu shadowHits=%llu fallbacks=%llu failures=%llu batches=%llu\n",
+	            static_cast<unsigned long long>(stats.textures_loaded),
+	            static_cast<unsigned long long>(stats.gdds_loaded),
+	            static_cast<unsigned long long>(stats.dds_loaded),
+	            static_cast<unsigned long long>(stats.shadow_gdds_hits),
+	            static_cast<unsigned long long>(stats.fallbacks),
+	            static_cast<unsigned long long>(stats.failures),
+	            static_cast<unsigned long long>(stats.batches_submitted));
+
+	fs::remove_all(tmp, ec);
+	return ok;
+}
+
+int wmain(int argc, wchar_t **argv)
+{
+	std::setvbuf(stdout, nullptr, _IONBF, 0);
 	HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 	if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
 		std::printf("CoInitializeEx failed: 0x%08X\n", static_cast<unsigned>(hr));
@@ -466,16 +683,19 @@ int wmain(int argc, wchar_t **argv)
 	DirectStorageLoader::WarmupAsync(dev.Get());
 
 	bool ok = true;
-	for (int i = 1; i < argc; ++i) {
-		if (!CompareTextures(dev.Get(), ctx.Get(), argv[i]))
+	if (argc < 2 || !_wcsicmp(argv[1], L"--self-test")) {
+		ok = RunSelfTest(dev.Get(), ctx.Get());
+	} else {
+		for (int i = 1; i < argc; ++i) {
+			if (!CompareTextures(dev.Get(), ctx.Get(), argv[i]))
+				ok = false;
+		}
+		if (!TestGddsRoundtrip(dev.Get(), ctx.Get(), argv[1], L"test_roundtrip.gdds"))
+			ok = false;
+		DeleteFileW(L"test_roundtrip.gdds");
+		if (!TestAsyncBatch(dev.Get(), ctx.Get(), argc - 1, argv + 1))
 			ok = false;
 	}
-
-	if (!TestGddsRoundtrip(dev.Get(), ctx.Get(), argv[1], L"test_roundtrip.gdds"))
-		ok = false;
-
-	if (!TestAsyncBatch(dev.Get(), ctx.Get(), argc - 1, argv + 1))
-		ok = false;
 
 	DirectStorageLoader::Shutdown();
 	CoUninitialize();

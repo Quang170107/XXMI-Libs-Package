@@ -38,6 +38,7 @@ HackerDevice::HackerDevice(IDXGIAdapter* adapter, IDXGIDevice1* original_dxgi_de
 
 HackerDevice::~HackerDevice()
 {
+	DirectStorageLoader::ShutdownForDevice(_orig);
 	ClearInputLayoutCache();
 
 	if (mIniResourceView)
